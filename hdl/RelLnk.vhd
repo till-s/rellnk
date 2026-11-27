@@ -78,6 +78,11 @@ entity RelLnk is
       vldOutRx        : out std_logic;
       lstOutRx        : out std_logic;
       rdyOutRx        : in  std_logic;
+      -- abort current RX (packet not ACKed to peer and
+      -- the rest of the current packet is dropped
+      -- Note that this feature is disabled if
+      -- FAST_ACK is enabled.
+      abtOutRx        : in  std_logic := '0';
 
       oobOutRx        : out std_logic_vector(7 downto 0);
 
@@ -162,6 +167,7 @@ architecture rtl of RelLnk is
       rexRdPtr          : signed(LD_FIFO_DEPTH_G downto 0);
       rexLstPtr         : signed(LD_FIFO_DEPTH_G downto 0);
       fifoHoldPtr       : signed(LD_FIFO_DEPTH_G downto 0);
+      rxAbort           : std_logic;
       syn               : std_logic;
       synSent           : std_logic;
    end record RegType;
@@ -183,6 +189,7 @@ architecture rtl of RelLnk is
       rexRdPtr          => (others => '0'),
       rexLstPtr         => (others => '0'),
       fifoHoldPtr       => (others => '0'),
+      rxAbort           => '0',
       syn               => '0',
       synSent           => '0'
    );
@@ -243,7 +250,7 @@ begin
       rdyOutTx,
       oobInpTx,
       datInpRx, vldInpRx, lstInpRx,
-      rdyOutRx,
+      rdyOutRx, abtOutRx,
       fifoFull, fifoWrPtr, fifoEmpty, fifoRdPtr, fifoRdDat,
       rexFifoEmpty, rexFifoRdDat, rexFifoWrPtr,
       rst, synReq
@@ -379,13 +386,17 @@ begin
             end if;
 
          when COPY_PLD  =>
-            rdyInpRx <= rdyOutRx;
+            if ( not FAST_ACK_G and (abtOutRx = '1') ) then
+               v.rxAbort := '1';
+            end if;
+            rdyInpRx <= rdyOutRx or v.rxAbort;
             vldOutRx <= vldInpRx;
-            if ( (vldInpRx and lstInpRx and rdyOutRx) = '1' ) then
-               if ( not FAST_ACK_G ) then
+            if ( (vldInpRx and lstInpRx and (rdyOutRx or v.rxAbort)) = '1' ) then
+               if ( not FAST_ACK_G and (v.rxAbort = '0') ) then
                   v.txAck    := r.txAckDly;
                   v.rxReq    := r.rxReq + 1;
                end if;
+               v.rxAbort := '0';
                v.rxState := IDLE;
             end if;
 
