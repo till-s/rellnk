@@ -78,10 +78,14 @@ entity RelLnk is
       vldOutRx        : out std_logic;
       lstOutRx        : out std_logic;
       rdyOutRx        : in  std_logic;
-      -- abort current RX (packet not ACKed to peer and
+      -- abort current RX. Packet not ACKed to peer and
       -- the rest of the current packet is dropped
       -- Note that this feature is disabled if
       -- FAST_ACK is enabled.
+      -- Note: vldOutRx, lstOutRx and datOutRx are
+      --       still streaming the packet but
+      --       'rdyOutRx' is asserted for the remainder
+      --       of the packet internally.
       abtOutRx        : in  std_logic := '0';
 
       oobOutRx        : out std_logic_vector(7 downto 0);
