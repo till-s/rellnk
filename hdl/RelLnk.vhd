@@ -45,7 +45,7 @@ entity RelLnk is
       -- enable sending ACK immediately after receiving the
       -- header; this may abort retransmissions (before the
       -- packet has been received!) but is more responsive
-      -- if there are store-and forward elements downstream
+      -- if there are store-and forward elements upstream
       -- (e.g., CRC checking).
       -- Use only if the peer is guaranteed to have sent
       -- a full frame before it gets to see an immediate
@@ -354,7 +354,7 @@ begin
             rdyInpRx <= '1';
             if ( vldInpRx = '1' ) then
                if ( lstInpRx = '1' ) then
-                  if ( FAST_ACK_G ) then
+                  if ( not FAST_ACK_G ) then
                      v.txAck    := r.txAckDly;
                   end if;
                   v.rxState := IDLE;
