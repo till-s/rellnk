@@ -10,8 +10,8 @@
 #include <chrono>
 #include <thread>
 
-//#define DBGPRINTF(args...) do {printf(args);} while (0)
-#define DBGPRINTF(args...) do {} while (0)
+#define DBGPRINTF(args...) do {printf(args);} while (0)
+//#define DBGPRINTF(args...) do {} while (0)
 
 // Simple reliable full-duplex link
 //
@@ -24,9 +24,9 @@
 //       - amount of unacked data
 // d) If the sender does not receive an ACK for an outstanding REQ then
 //    *all* outstanding REQs are retransmitted in their original order.
-//   I.e., the receiver is supposed to accept packets strictly in-order.
-//   It does not have to handle 'holes' in the sequence and may discard
-//   any out-of-sequence packets.
+//    I.e., the receiver is supposed to accept packets strictly in-order.
+//    It does not have to handle 'holes' in the sequence and may discard
+//    any out-of-sequence packets.
 // e) The receiver may 'coalesce' acknowledgements; i.e., it only has
 //    to ACK the latest in-sequence REQ it received.
 //    When the sender receives an ACK it may remove all cached REQs from
@@ -49,20 +49,23 @@
 //    retransmission (if this ACKONLY packet is lost then the sender will
 //    eventually retransmit and trigger a new ACKONLY response).
 
-namespace simple_link {
+namespace reliable_link {
 
-enum class MsgType { DATA, ACKONLY, SYN };
+enum class MsgType { TEST, DATA, ACKONLY, SYN };
 
-class MsgPtr;
+// Sequence number (modulo NBITS arithmetic)
 
+template <uint8_t NBITS>
 class SeqNo {
 private:
 	uint8_t val_ {0};
 
-	static constexpr uint8_t msk_ = 3;
 public:
+	static constexpr uint8_t MASK = (1<<NBITS) - 1;
 	SeqNo() = default;
-	SeqNo(uint8_t val) : val_(val) {}
+
+	SeqNo(uint8_t val) : val_(val & MASK) {}
+
 	SeqNo(const SeqNo &rhs) {
 		val_ = rhs.val_;
 	}
@@ -72,24 +75,37 @@ public:
 	}
 
 	SeqNo &operator=(uint8_t val) {
-		val_ = val;
+		val_ = val & MASK;
 		return *this;
 	}
 
-//	operator unsigned() const { return val_; }
-	uint8_t get() const { return val_; }
+    // convert to numerical value; DONT
+    // provide casting operators to avoid
+    // inadvertent conversion in expressions
+    // which could hamper the modulo operations!
+    // E.g., if 'operator unsigned()' were
+    // available then (with SeqNo a,b)
+    //    a == b + 1
+    // would be ambiguous (and an error)
+	uint8_t toU() const { return val_; }
 
 	SeqNo operator-(const SeqNo &rhs) const {
-		return SeqNo( (val_ - rhs.val_) & msk_ );
+		return SeqNo( (val_ - rhs.val_) & MASK );
 	}
 
 	SeqNo operator+(const SeqNo &rhs) const {
-		return SeqNo( (val_ + rhs.val_) & msk_ );
+		return SeqNo( (val_ + rhs.val_) & MASK );
 	}
 
-	SeqNo &operator++() { val_ = (val_ + 1) & msk_; return *this; }
+	SeqNo &operator++() {
+        val_ = ++val_ & MASK;
+        return *this;
+    }
 
-	SeqNo &operator--() { val_ = (val_ - 1) & msk_; return *this; }
+	SeqNo &operator--() {
+        val_ = --val_ & MASK;
+        return *this;
+    }
 
 	bool operator<(const SeqNo &rhs) const {
 		return val_ < rhs.val_;
@@ -111,60 +127,70 @@ public:
 	}
 };
 
-class Header {
-private:
-	SeqNo   req_;
-	SeqNo   ack_;
-	MsgType typ_;
-public:
-	void setReq(const SeqNo &x) { req_ = x; }
-	void setAck(const SeqNo &x) { ack_ = x; }
-	void setTyp(MsgType x) { typ_ = x; }
+// The 'Link' and 'Channel' templates requires a 'MsgWrapper'
+// type with properties as outlined in this example:
+//
+// struct MsgWrapper {
+//    // define a (smart) pointer type for payload/user messages.
+//    // must obey 'shared_ptr' semantics.
+//    using MsgPtr = <user shared pointer type>;
+//    // defined a sequence number type (use SeqNo template)
+//    using SeqNo  = reliable_link::SeqNo<user defined number of bits>
+//
+//    // constructor from a message buffer; MsgWrapper holds an instance
+//    // of the payload/user buffer.
+//    MsgWrapper(MsgPtr payload); 
+//    // empty constructor; wrapped user buffer is NULL
+//    MsgWrapper();
+//    // support copies
+//    MsgWrapper(const MsgWrapper &)           = default;
+//    MsgWrapper &operator=(const MstWrapper&) = default;
+//
+//    // yield true/false if the embedded payload pointer is valid/null
+//    operator bool() const;
+//
+//    // extract (a copy of) the shared pointer embedded in the Wrapper
+//    MsgPtr   strip();
+//
+//    // NOTE: caller must determine that operator bool() returns
+//    //       true before calling any of the following methods.
+//
+//    // extract req/ack numbers and message type;
+//    SeqNo   req() const;
+//    SeqNo   ack() const;
+//    MsgType typ() const;
+//
+//    // set req/ack numbers and message type;
+//    void setReq(const SeqNo &);
+//    void setAck(const SeqNo &);
+//    void setTyp(MsgType);
+//
+// };
 
-	const SeqNo &req() { return req_; }
-	const SeqNo &ack() { return ack_; }
-	MsgType typ() { return typ_; }
-};
-
-struct Msg : Header {
-	int pld;
-	int idx;
-};
-
-struct MsgPtr : public std::shared_ptr<Msg> {
-
-	MsgPtr() = default;
-
-	MsgPtr(std::shared_ptr<Msg> m) : std::shared_ptr<Msg>(m) {}
-
-	MsgPtr &operator=(const std::shared_ptr<Msg> &rhs) {
-		std::shared_ptr<Msg>::operator=(rhs);
-		return *this;
-	}
-};
-
-//using MsgPtr = std::shared_ptr<Msg>;
-
+template <typename MSG_WRAPPER>
 class Channel {
 public:
-	virtual void post(MsgPtr) = 0;
+    // allocate a new message
+    virtual MSG_WRAPPER msgAlloc()   = 0;
+	virtual void sndMsg(MSG_WRAPPER) = 0;
 	// recvMsg to return nullptr when the channel is shut down;
 	// this can be used to terminate RX threads
-	virtual MsgPtr rcvMsg()   = 0;
+	virtual MSG_WRAPPER rcvMsg()    = 0;
 	virtual ~Channel()        = default;
 };
 
-using ChannelPtr = std::shared_ptr<Channel>;
 using Timeout    = std::chrono::time_point<std::chrono::steady_clock>;
 
-template <typename MT, int LDDSZ = -1, uint8_t SWSZ = 3>
-class Link : public std::enable_shared_from_this<Link<MT,LDDSZ,SWSZ>> {
+template <typename MSG_WRAPPER, int LDDSZ = -1, uint8_t SWSZ = 0>
+class Link : public std::enable_shared_from_this<Link<MSG_WRAPPER,LDDSZ,SWSZ>> {
 public:
-	static constexpr const int                    LDDATWINSZ = LDDSZ;
-	static constexpr const uint8_t                SEQWINSZ   = SWSZ;
-	static constexpr const size_t                 DATWINSZ   = (LDDATWINSZ >= 0 ? (1<<LDDATWINSZ) : 0);
+	using MsgWrapper = MSG_WRAPPER;
+    using SeqNo      = typename MSG_WRAPPER::SeqNo;
+    using ChannelPtr = std::shared_ptr<Channel<MSG_WRAPPER>>;
 
-	using MsgPtr = MT;
+	static constexpr const int                    LDDATWINSZ = LDDSZ;
+	static constexpr const uint8_t                SEQWINSZ   = 0 == SWSZ ? SeqNo::MASK : SWSZ;
+	static constexpr const size_t                 DATWINSZ   = (LDDATWINSZ >= 0 ? (1<<LDDATWINSZ) : 0);
 
 protected:
 	std::shared_ptr<Link> shared_from_this() {
@@ -184,9 +210,9 @@ private:
 	bool                                          rexActive_ { false };
 	bool                                          synActive_ { false };
 	bool                                          running_ { true };
-	std::deque<std::pair<MsgPtr, Timeout>>        rex_;
-	std::deque<MsgPtr>                            txq_;
-	std::deque<MsgPtr>                            rxq_;
+	std::deque<std::pair<MsgWrapper, Timeout>>    rex_;
+	std::deque<MsgWrapper>                        txq_;
+	std::deque<MsgWrapper>                        rxq_;
 	ChannelPtr                                    chnl_;
 	size_t                                        unackedData_ {0};
 
@@ -228,8 +254,21 @@ protected:
 		synActive_   = true;
 		unackedData_ = 0;
 	}
+
+	void sendSyn() {
+		MsgWrapper m = msgAlloc();
+		m->setTyp( MsgType::SYN );
+		m->setReq( txReq_ );
+		m->setAck( rxAck_ );
+		chnl_->sndMsg(m);
+	}
+
 public:
 	Link(ChannelPtr chnl) : chnl_(chnl) {}
+
+    virtual MsgWrapper msgAlloc() {
+        return chnl_->msgAlloc();
+    }
 
 	virtual void shutdown() {
 		{
@@ -255,25 +294,42 @@ public:
 		// new threads may be spawned after this
 	}
 
-	virtual MsgPtr msgAlloc() {
-		MsgPtr m = std::make_shared<Msg>();
-		m->setTyp( MsgType::DATA );
-		return m;
-	}
-
 	// returns nullptr if the link has been shut down
-	virtual MsgPtr pop() {
+	virtual MsgWrapper pop() {
 		std::unique_lock<std::mutex> l(mtx_);
 		while ( running_ && rxq_.empty() ) {
 			rxDat_.wait(l);
 		}
 		if ( ! running_ ) {
-			return MsgPtr();
+			return MsgWrapper();
 		}
-		MsgPtr m = rxq_.front();
+		MsgWrapper m = rxq_.front();
 		rxq_.pop_front();
 		return m;
 	}
+
+	virtual void send(MsgWrapper m) {
+		if ( m ) {
+		    m->setTyp( MsgType::DATA );
+			bool notifyTx;
+			{
+			std::unique_lock<std::mutex> l(mtx_);
+			while ( running_ && (txq_.size() >= TX_Q_SIZE) ) {
+				txSpc_.wait(l);
+			}
+			if ( ! running_ ) {
+				// silently dump
+				return;
+			}
+			notifyTx = txq_.empty();
+			txq_.push_back(m);
+			}
+			if ( notifyTx ) {
+				txRdy_.notify_one();
+			}
+		}
+	}
+
 
 	// request SYNC with peer (start a new connection).
 	// Note that concurrent attempts to sync by both peers
@@ -299,21 +355,13 @@ public:
 		}
 	}
 
-	virtual void sendSyn() {
-		MsgPtr m = msgAlloc();
-		m->setTyp( MsgType::SYN );
-		m->setReq( txReq_ );
-		m->setAck( rxAck_ );
-		chnl_->post(m);
-	}
-
 	virtual void rxRun() {
 		// hold a reference of the shared pointer while running
 		// if this method is overridden the subclass may have
 		// to acquire another reference to prevent destruction
 		auto ref = shared_from_this();
 
-		MsgPtr m;
+		MsgWrapper m;
 		while ( (m = chnl_->rcvMsg()) ) {
 			bool wakeRex      = false;
 			bool wakeTx       = false;
@@ -341,51 +389,51 @@ public:
 				continue;
 			}
 			// ack processing
-			if ( (m->ack() - txAck_) <= (txReq_ - txAck_) ) {
+			if ( (m.ack() - txAck_) <= (txReq_ - txAck_) ) {
 				// OK (normal case); ack is in the retransmission queue
 				//
 				// if window was full wake transmitter since we're going to make space
-				wakeTx  = ((txReq_ - txAck_) == SeqNo(SEQWINSZ));
-				// remove anything up to 'm->ack' from the retransmission queue
-				while ( ! rex_.empty() && (m->ack() - rex_.front().first->req()) < SeqNo(SEQWINSZ) ) {
+				wakeTx  = ((txReq_ - txAck_) == SEQWINSZ);
+				// remove anything up to 'm.ack' from the retransmission queue
+				while ( ! rex_.empty() && (m.ack() - rex_.front().first.req()) < SEQWINSZ ) {
 					// if the retransmission queue was changed; wake the REX thread
 					wakeRex       = true;
 					if ( DATWINSZ ) {
 						// if we use the 'unackedData' window we must wake the tx to recheck if there is space for
 						// the next message
 						wakeTx        = true;
-						unackedData_ -= rex_.front().first->pld;
+						unackedData_ -= rex_.front().first->size();
 					}
-					DBGPRINTF("RX removed REQ %u ACK %u from rex q; unackedData %zu\n", unsigned(rex_.front().first->req().getU()), unsigned(rex_.front().first->ack().getU()), unackedData_);
+					DBGPRINTF("RX removed REQ %u ACK %u from rex q; unackedData %zu\n", rex_.front().first.req().toU(), rex_.front().first.ack().toU(), unackedData_);
 					rex_.pop_front();
 				}
-				txAck_ = m->ack();
+				txAck_ = m.ack();
 			} else {
 				// a redundant ACK for which we already have removed the retransmission; ignore
-				DBGPRINTF("RX Out of order ACK ?? %u, txReq %u, txAck %u\n", unsigned(m->ack().getU()), unsigned(txReq_.getU()), unsigned(txAck_.getU()));
+				DBGPRINTF("RX Out of order ACK ?? %u, txReq %u, txAck %u\n", m.ack().toU(), txReq_.toU(), txAck_.toU());
 			}
 
 			// req processing
 			//
 			if ( MsgType::ACKONLY == m->typ() ) {
 				// Ignore req number of ACKONLY message
-				DBGPRINTF("RX ACK MSG r %u a %u; DROP\n", unsigned(m->req().getU()), unsigned(m->ack().getU()));
+				DBGPRINTF("RX ACK MSG r %u a %u; DROP\n", m.req().toU(), m.ack().toU());
 			} else {
-				if ( m->req() == rxReq_ + 1 ) {
+				if ( m.req() == rxReq_ + 1 ) {
 					// New request, received in sequence
 					// immediate ACK if necessary
 					wakeConsumer = rxq_.empty();
 					rxq_.push_back(m);
 					++rxReq_;
 					wakeTx       = true;
-					DBGPRINTF("RX ACCEPT MSG r %u a %u\n", unsigned(m->req().getU()), unsigned(m->ack().getU()));
+					DBGPRINTF("RX ACCEPT MSG r %u a %u\n", m.req().toU(), m.ack().toU());
 				} else {
 					// they haven't seen the ack to this? force
 					// retransmission of ack immediatelyl
 					//
 					rxAck_ = rxReq_ - 1;
 					wakeTx = true;
-					DBGPRINTF("RX Redundant REQ %u ACK %u; DROP\n", unsigned(m->req().getU()), unsigned(m->ack().getU()));
+					DBGPRINTF("RX Redundant REQ %u ACK %u; DROP\n", m.req().toU(), m.ack().toU());
 				}
 			}
 			l.unlock();
@@ -407,9 +455,9 @@ public:
 		// to acquire another reference to prevent destruction
 		auto ref = shared_from_this();
 
-		std::queue<MsgPtr> q;
+		std::queue<MsgWrapper> q;
 		while ( 1 ) {
-			MsgPtr m;
+			MsgWrapper m;
 			{
 				std::unique_lock<std::mutex> l(mtx_);
 				while ( running_ && (rex_.empty() || (Timeout::clock::now() < rex_.front().second)) ) {
@@ -427,30 +475,30 @@ public:
 
 				// stop the TX thread from sending and adding to the rex_ queue
 				rexActive_     = true;
-				SeqNo   rexReq = rex_.front().first->req(); // first REQ to retransmit
-				SeqNo   rexLst = rex_.back().first->req();  // last REQ to retransmit
+				SeqNo   rexReq = rex_.front().first.req(); // first REQ to retransmit
+				SeqNo   rexLst = rex_.back().first.req();  // last REQ to retransmit
 				--rexReq; // re-decrement
 				do {
 					++rexReq;
 					// check if rexReq is still in the retransmission queue; because we unlock
 					// while transmission is under way the RX could receive ACKs and modify the queue
 					for ( auto it = rex_.begin(); it != rex_.end(); ++it ) {
-						if (it->first->req() == rexReq ) {
-							MsgPtr m = it->first;
+						if (it->first.req() == rexReq ) {
+							MsgWrapper m = it->first;
 							// update the ACK field; we may have seen more REQs since
 							// sending the original
 							rxAck_ = rxReq_;
 							m->setAck( rxReq_ );
-							DBGPRINTF("REX REQ %u, ACK %u\n", unsigned(m->req().getU()), unsigned(m->ack().getU()));
+							DBGPRINTF("REX REQ %u, ACK %u\n", m.req().toU(), m.ack().toU());
 							l.unlock();
-							chnl_->post(m);
+							chnl_->sndMsg(m);
 							l.lock();
 							// q may have changed;
 							for ( it = rex_.begin(); it != rex_.end(); ++it ) {
-								if ( it->first->req() == rexReq ) {
+								if ( it->first.req() == rexReq ) {
 									// still there; adjust the timeout
 									it->second = Timeout::clock::now() + REX_TIMEOUT;
-									DBGPRINTF("REX readjusted timeout REQ %u, ACK %u\n", unsigned(it->first->req().getU()), unsigned(it->first->ack().getU()));
+									DBGPRINTF("REX readjusted timeout REQ %u, ACK %u\n", it->first.req().toU(), it->first.ack().toU());
 									break;
 								}
 							}
@@ -461,27 +509,6 @@ public:
 				rexActive_ = false;
 			}
 			txRdy_.notify_one(); // in case they waited for rexActive_ to become false
-		}
-	}
-
-	virtual void send(MsgPtr m) {
-		if ( m ) {
-			bool notifyTx;
-			{
-			std::unique_lock<std::mutex> l(mtx_);
-			while ( running_ && (txq_.size() >= TX_Q_SIZE) ) {
-				txSpc_.wait(l);
-			}
-			if ( ! running_ ) {
-				// silently dump
-				return;
-			}
-			notifyTx = txq_.empty();
-			txq_.push_back(m);
-			}
-			if ( notifyTx ) {
-				txRdy_.notify_one();
-			}
 		}
 	}
 
@@ -525,7 +552,7 @@ public:
 				canSend = canSend && ! txq_.empty();
 				if ( DATWINSZ ) {
 					// AND txdata fits (if DATWINSZ is enabled)
-					canSend = canSend && (txq_.front()->pld + unackedData_ <= DATWINSZ);
+					canSend = canSend && (txq_.front()->size() + unackedData_ <= DATWINSZ);
 				}
 				if ( canSend || (rxReq_ != rxAck_) ) {
 					break;
@@ -542,7 +569,7 @@ public:
 			}
 			//printf("TX q empty %u, rxReq_ %u, rxAck_ %u\n", txq_.empty(), rxReq_, rxAck_);
 			bool noRex   = false;
-			MsgPtr m;
+			MsgWrapper m;
 			if ( ! canSend ) {
 				m      = msgAlloc();
 				m->setTyp( MsgType::ACKONLY );
@@ -554,7 +581,7 @@ public:
 				// step tx sequency number
 				++txReq_;
 				if ( DATWINSZ ) {
-					unackedData_ += m->pld;
+					unackedData_ += m->size();
 				}
 			}
 			m->setReq( txReq_ );
@@ -568,7 +595,7 @@ public:
 				rex_.push_back({m,timeout});
 			}
 			l.unlock();
-			chnl_->post(m);
+			chnl_->sndMsg(m);
 			if ( wakeRex ) {
 				rexAdj_.notify_one();
 			}
@@ -582,7 +609,50 @@ public:
 	}
 };
 
-} // namespace simple_link
+} // namespace reliable_link
+
+using namespace reliable_link;
+
+struct Header {
+
+    using SeqNo = reliable_link::SeqNo<2>;
+
+	SeqNo   req_;
+	SeqNo   ack_;
+	MsgType typ_;
+
+};
+
+struct Msg : Header {
+	int pld;
+	int idx;
+
+};
+
+struct MsgWrapper : public std::shared_ptr<Msg> {
+    using SeqNo = Msg::SeqNo;
+
+	MsgWrapper() = default;
+
+	MsgWrapper(std::shared_ptr<Msg> m) : std::shared_ptr<Msg>(m) {}
+
+	MsgWrapper &operator=(const std::shared_ptr<Msg> &rhs) {
+		std::shared_ptr<Msg>::operator=(rhs);
+		return *this;
+	}
+
+	void setReq(const SeqNo &x) { get()->req_ = x; }
+	void setAck(const SeqNo &x) { get()->ack_ = x; }
+	void setTyp(MsgType x) { get()->typ_ = x; }
+
+	const SeqNo &req() const { return get()->req_; }
+	const SeqNo &ack() const { return get()->ack_; }
+	MsgType typ()      const { return get()->typ_; }
+    size_t size()      const { return get()->pld;  }
+};
+
+
+
 
 template <typename T>
 struct SyncQ {
@@ -671,9 +741,9 @@ public:
 	}
 };
 
-class QChannel : public simple_link::Channel {
+class QChannel : public reliable_link::Channel<MsgWrapper> {
 public:
-	using QPtr = std::shared_ptr<SyncQ<simple_link::MsgPtr>>;
+	using QPtr = std::shared_ptr<SyncQ<MsgWrapper>>;
 private:
 	QPtr                            txq_, rxq_;
 	Rand                            rnd_;
@@ -681,22 +751,27 @@ public:
 	QChannel(QPtr txq, QPtr rxq, int seed) : txq_(txq), rxq_(rxq), rnd_(seed) {
 	}
 
-	virtual void post(simple_link::MsgPtr m) override {
+	virtual MsgWrapper msgAlloc() override {
+		MsgWrapper m = std::make_shared<Msg>();
+		return m;
+	}
+
+	virtual void sndMsg(MsgWrapper m) override {
 		int32_t r = rnd_();
 		DBGPRINTF("random %i\n", r);
 		// NOTE: lsbit is not really that random (state size 8) and led to a certain REQ always being dropped!
 		if ( true && !!(r & (1<<30)) ) {
-			DBGPRINTF("message posted random DROP REQ %u, ACK %u\n", unsigned(m->req().getU()), unsigned(m->ack().getU()));
+			DBGPRINTF("message posted random DROP REQ %u, ACK %u\n", m.req().toU(), m.ack().toU());
 			return; // drop
 		}
-		DBGPRINTF("message posted REQ %u, ACK %u\n", unsigned(m->req().getU()), unsigned(m->ack().getU()));
+		DBGPRINTF("message posted REQ %u, ACK %u\n", m.req().toU(), m.ack().toU());
 		txq_->push(m);
 	}
 
-	virtual simple_link::MsgPtr rcvMsg() override {
-		simple_link::MsgPtr m = rxq_->pop();
+	virtual MsgWrapper rcvMsg() override {
+		MsgWrapper::MsgPtr m = rxq_->pop();
 		if ( m ) {
-			DBGPRINTF("message popped REQ %u, ACK %u\n", unsigned(m->req().getU()), unsigned(m->ack().getU()));
+			DBGPRINTF("message popped REQ %u, ACK %u\n", m.req().toU(), m.ack().toU());
 		} else {
 			DBGPRINTF("message popped SHUTDOWN\n");
 		}
@@ -704,7 +779,7 @@ public:
 	}
 };
 
-using LPtr = std::shared_ptr<simple_link::Link<simple_link::MsgPtr, 6>>;
+using LPtr = std::shared_ptr<reliable_link::Link<MsgWrapper,std::shared_ptr, 6>>;
 
 class Checker {
 	LPtr   ltx_;
