@@ -58,6 +58,9 @@ entity StrmBufOrDrop is
       lstInp          : in  std_logic;
       rdyInp          : out std_logic;
 
+      -- asserted while a frame is being dropped
+      dropped         : out std_logic;
+
       datOut          : out std_logic_vector(7 downto 0);
       vldOut          : out std_logic;
       lstOut          : out std_logic;
@@ -67,7 +70,7 @@ end entity StrmBufOrDrop;
 
 architecture rtl of StrmBufOrDrop is
 
-   type   StateType         is (IDLE, DROP, FWD);
+   type   StateType         is (IDLE, DROP, FWD, WAI);
 
    type   RegType           is record
       state                 : StateType;
@@ -98,15 +101,26 @@ begin
    begin
       v         := r;
       wen       := '0';
-      ren       := '0';
+      ren       := (not fifoEmpty and rdyOut);
       rdyInp    <= '0';
       lst       := '0';
+      dropped   <= '0';
 
-      if ( (r.lstSeen = '1') and (r.occupied = 1) ) then
+      -- note that 'r.occupied /= 0' does not imply 'not fifoEmpty': because
+      -- of pipeline stages in the fifo!
+      if ( ((not fifoEmpty and r.lstSeen) = '1') and (r.occupied = 1) ) then
          lst := '1';
       end if;
 
+      if ( (lst and rdyOut) = '1' ) then
+         v.lstSeen := '0';
+      end if;
+
       case ( r.state ) is
+         when WAI  =>
+            -- delay one cycle with rdyInp deasserted
+            v.state := IDLE;
+
          when IDLE =>
             rdyInp <= '1';
             if ( vldInp = '1' ) then
@@ -115,8 +129,11 @@ begin
                   v.lstSeen := lstInp;
                   if ( lstInp = '0' ) then
                      v.state   := FWD;
+                  else
+                     v.state   := WAI;
                   end if;
                else
+                  dropped <= '1';
                   if ( lstInp = '0' ) then
                      v.state := DROP;
                   end if;
@@ -124,9 +141,10 @@ begin
             end if;
 
          when DROP =>
-            rdyInp <= '1';
+            rdyInp  <= '1';
+            dropped <= '1';
             if ( (vldInp and lstInp) = '1' ) then
-               v.state := IDLE;
+               v.state := WAI;
             end if;
 
          when FWD  =>
@@ -139,7 +157,7 @@ begin
                wen       := '1';
                v.lstSeen := lstInp;
                if ( lstInp = '1' ) then
-                  v.state := IDLE;
+                  v.state := WAI;
                end if;
             end if;
       end case;
