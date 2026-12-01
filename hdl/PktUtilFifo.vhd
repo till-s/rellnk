@@ -30,6 +30,8 @@ use     ieee.numeric_std.all;
 
 entity PktUtilFifo is
    generic (
+      -- note that due to the registered output the
+      -- fifo's capacity is actually 2**LD_FIFO_DEPTH_G + 1
       LD_FIFO_DEPTH_G : natural;
       -- WR_UNDO_G:
       --  - TRUE:  support wrUndo and cmPtr
