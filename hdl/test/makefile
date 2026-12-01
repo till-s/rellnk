@@ -31,6 +31,7 @@ VPATH=../
 
 PROGS+=EOFTagTb CobsDecoderTb CobsEncoderTb
 PROGS+=CobsCrcLE15GenTb CobsCrcLE15CheckTb RelLnkTb RelLnkRndTb RelLnkSynTb
+PROGS+=StrmBufOrDropTb
 
 all: $(PROGS)
 
@@ -68,6 +69,8 @@ RelLnk.o: RelLnkPkg.o PktUtilFifo.o
 
 PktDropRnd.o: PktDrop.o RndPkg.o
 StrmPauseRnd.o: StrmPause.o RndPkg.o
+StrmBufOrDrop.o: PktUtilFifo.o
+StrmBufOrDropTb.o: StrmBufOrDrop.o
 
 RelLnkTb.o: RelLnkPkg.o RelLnk.o PktUtilFifo.o
 RelLnkRndTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o
