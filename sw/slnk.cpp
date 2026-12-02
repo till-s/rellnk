@@ -24,8 +24,9 @@ struct Msg : Header {
 };
 
 struct MsgWrapper : public std::shared_ptr<Msg> {
-    using SeqNo  = Msg::SeqNo;
-    using MsgPtr = MsgWrapper;
+	using SeqNo  = Msg::SeqNo;
+	using MsgPtr = MsgWrapper;
+	static constexpr uint8_t SEQWINSZ = SeqNo::MASK;
 
 	MsgWrapper() = default;
 

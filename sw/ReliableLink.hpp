@@ -162,6 +162,10 @@ public:
 //    // defined a sequence number type (use SeqNo template)
 //    using SeqNo  = ReliableLink::SeqNo<user defined number of bits>
 //
+//    // define the window size; typically this is SeqNo::MASK but
+//    // could be smaller
+//    static constexpr uint8_t SEQWINSZ = SeqNo::MASK;
+//
 //    // constructor from a message buffer; MsgWrapper holds an instance
 //    // of the payload/user buffer.
 //    MsgWrapper(MsgPtr payload);
@@ -210,8 +214,8 @@ public:
 };
 
 
-template <typename MSG_WRAPPER, int LDDSZ = -1, uint8_t SWSZ = 0>
-class Link : public std::enable_shared_from_this<Link<MSG_WRAPPER,LDDSZ,SWSZ>> {
+template <typename MSG_WRAPPER, int LDDSZ = -1>
+class Link : public std::enable_shared_from_this<Link<MSG_WRAPPER,LDDSZ>> {
 public:
 	using MsgWrapper = MSG_WRAPPER;
 	using SeqNo      = typename MSG_WRAPPER::SeqNo;
@@ -221,12 +225,18 @@ public:
 	using Duration   = std::chrono::milliseconds;
 
 	static constexpr const int                    LDDATWINSZ = LDDSZ;
-	static constexpr const uint8_t                SEQWINSZ   = 0 == SWSZ ? SeqNo::MASK : SWSZ;
+	static constexpr const uint8_t                SEQWINSZ   = MSG_WRAPPER::SEQWINSZ;
 	static constexpr const size_t                 DATWINSZ   = (LDDATWINSZ >= 0 ? (1<<LDDATWINSZ) : 0);
 
 	struct Config {
 		size_t txQSize_     {2};
 		size_t rxQSize_     {SEQWINSZ};
+		// whether to assume we can throttle the peer
+		// by reducing 'rxSpc_'.
+		// Note that this does not affect the code extracting
+		// the 'txWin_' from received messages. If flow-control
+		// is not implemented by the peer then
+		// MSG_WRAPPER::win() simply must return SEQWINSZ
 		bool   flowControl_ {true};
 
 		Config &txQSize(size_t v) {
