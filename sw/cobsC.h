@@ -208,7 +208,7 @@ cobsCDecodeInit(CobsCDecoderCtx *ctx)
  *     are exhausted.
  *
  * Note that source data may be consumed even with no destination
- * space available (e.g., to remove EOF or contination bytes).
+ * space available (e.g., to remove EOF or continuation bytes).
  */
 int cobsCDecode(CobsCDecoderCtx *ctx);
 

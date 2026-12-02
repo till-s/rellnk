@@ -30,6 +30,8 @@ project( cobsC LANGUAGES C )
 
 set( cobsC_SOURCES cobsC.c )
 
+include_directories("./")
+
 add_library( cobsC_objs OBJECT ${cobsC_SOURCES} )
 # use objects with $<TARGET_OBJECTS:cobsC>
 add_library( cobsC $<TARGET_OBJECTS:cobsC_objs> )
