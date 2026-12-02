@@ -213,16 +213,37 @@ public:
 template <typename MSG_WRAPPER, int LDDSZ = -1, uint8_t SWSZ = 0>
 class Link : public std::enable_shared_from_this<Link<MSG_WRAPPER,LDDSZ,SWSZ>> {
 public:
-    using MsgWrapper = MSG_WRAPPER;
-    using SeqNo      = typename MSG_WRAPPER::SeqNo;
-    using ChannelPtr = std::shared_ptr<Channel<MSG_WRAPPER>>;
-    using Timeout    = std::chrono::time_point<std::chrono::steady_clock>;
+	using MsgWrapper = MSG_WRAPPER;
+	using SeqNo      = typename MSG_WRAPPER::SeqNo;
+	using ChannelPtr = std::shared_ptr<Channel<MSG_WRAPPER>>;
+	using Timeout    = std::chrono::time_point<std::chrono::steady_clock>;
 
-    using Duration   = std::chrono::milliseconds;
+	using Duration   = std::chrono::milliseconds;
 
 	static constexpr const int                    LDDATWINSZ = LDDSZ;
 	static constexpr const uint8_t                SEQWINSZ   = 0 == SWSZ ? SeqNo::MASK : SWSZ;
 	static constexpr const size_t                 DATWINSZ   = (LDDATWINSZ >= 0 ? (1<<LDDATWINSZ) : 0);
+
+	struct Config {
+		size_t txQSize_     {2};
+		size_t rxQSize_     {SEQWINSZ};
+		bool   flowControl_ {true};
+
+		Config &txQSize(size_t v) {
+			txQSize_ = v;
+			return *this;
+		}
+
+		Config &rxQSize(size_t v) {
+			rxQSize_ = v;
+			return *this;
+		}
+
+		Config &flowControl(bool v) {
+			flowControl_ = v;
+			return *this;
+		}
+	};
 
 protected:
 	std::shared_ptr<Link> shared_from_this() {
@@ -255,8 +276,7 @@ private:
 	// there are no data to be transmitted).
 	Duration                                      ackTimeout_ { std::chrono::milliseconds(500) };
 
-	const size_t                                  txQSize_;
-	const size_t                                  rxQSize_;
+	const Config                                  config_;
 
 	std::atomic<FILE*>                            debug_ { nullptr };
 
@@ -318,7 +338,7 @@ protected:
 	}
 
 	size_t rxQSpace() const {
-		size_t spc = rxQSize_ - rxq_.size();
+		size_t spc = config_.rxQSize_ - rxq_.size();
 		if ( spc > SEQWINSZ ) {
 			spc = SEQWINSZ;
 		}
@@ -327,7 +347,9 @@ protected:
 
 	void prepReply(MsgWrapper m) {
 		rxAck_ = rxReq_;
-		rxSpc_ = rxQSpace();
+		if ( config_.flowControl_ ) {
+			rxSpc_ = rxQSpace();
+		}
 		if ( rxSpc_ < rxMinSpc_.load(std::memory_order_relaxed) ) {
 			rxMinSpc_.store(rxSpc_, std::memory_order_relaxed);
 		}
@@ -339,7 +361,8 @@ protected:
 	}
 
 public:
-	Link(ChannelPtr chnl, size_t txQSize = 2, size_t rxQSize = SEQWINSZ) : chnl_(chnl), txQSize_(txQSize), rxQSize_(rxQSize) {}
+	Link(ChannelPtr chnl, const Config &config = Config()) : config_(config) {
+	}
 
 	virtual Duration getAckTimeout() const {
 		return ackTimeout_;
@@ -410,7 +433,7 @@ public:
 			bool notifyTx = false;
 			{
 			std::unique_lock<std::mutex> l(mtx_);
-			while ( running_ && (txq_.size() >= txQSize_ ) ) {
+			while ( running_ && (txq_.size() >= config_.txQSize_ ) ) {
 				txSpc_.wait(l);
 			}
 			if ( ! running_ ) {
@@ -533,7 +556,7 @@ public:
 				if ( m.req() == rxReq_ + 1 ) {
 					// New request, received in sequence
 					// immediate ACK if necessary
-					if ( rxq_.size() < rxQSize_ ) {
+					if ( rxq_.size() < config_.rxQSize_ ) {
 						wakeConsumer = rxq_.empty();
 						rxq_.push_back(m);
 						if ( rxq_.size() > maxqfil_.load( std::memory_order_relaxed) ) {
