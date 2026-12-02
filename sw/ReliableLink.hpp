@@ -123,12 +123,12 @@ public:
 	}
 
 	SeqNo &operator++() {
-		val_ = ++val_ & MASK;
+		val_ = ((val_ + 1) & MASK);
 		return *this;
 	}
 
 	SeqNo &operator--() {
-		val_ = --val_ & MASK;
+		val_ = ((val_ - 1) & MASK);
 		return *this;
 	}
 
@@ -164,7 +164,7 @@ public:
 //
 //    // constructor from a message buffer; MsgWrapper holds an instance
 //    // of the payload/user buffer.
-//    MsgWrapper(MsgPtr payload); 
+//    MsgWrapper(MsgPtr payload);
 //    // empty constructor; wrapped user buffer is NULL
 //    MsgWrapper();
 //    // support copies
@@ -180,14 +180,18 @@ public:
 //    // NOTE: caller must determine that operator bool() returns
 //    //       true before calling any of the following methods.
 //
-//    // extract req/ack numbers and message type;
+//    // extract req/ack numbers, window size (#unacked messages the peer may send)
+//    // and message type;
 //    SeqNo   req() const;
 //    SeqNo   ack() const;
+//    uint8_t win() const;
 //    MsgType typ() const;
 //
-//    // set req/ack numbers and message type;
+//    // set req/ack numbers, window size (#unacked messages the peer may send)
+//    // and message type;
 //    void setReq(const SeqNo &);
 //    void setAck(const SeqNo &);
+//    void setWin(const uint8_t);
 //    void setTyp(MsgType);
 //
 // };
@@ -235,6 +239,8 @@ private:
 	SeqNo                                         txAck_ { 0 };
 	SeqNo                                         rxReq_ { 0 };
 	SeqNo                                         rxAck_ { 0 };
+	uint8_t                                       txWin_ { SEQWINSZ };
+	uint8_t                                       rxSpc_ { SEQWINSZ };
 	bool                                          rexActive_ { false };
 	bool                                          synActive_ { false };
 	bool                                          running_ { true };
@@ -250,6 +256,7 @@ private:
 	Duration                                      ackTimeout_ { std::chrono::milliseconds(500) };
 
 	const size_t                                  txQSize_;
+	const size_t                                  rxQSize_;
 
 	std::atomic<FILE*>                            debug_ { nullptr };
 
@@ -259,6 +266,9 @@ private:
 	std::atomic<unsigned>                         rxAckMsgs_ {0};
 	std::atomic<unsigned>                         rxDatMsgs_ {0};
 	std::atomic<unsigned>                         rxDrpMsgs_ {0};
+	std::atomic<unsigned>                         maxqfil_   {0};
+	std::atomic<unsigned>                         rxMinSpc_  {SEQWINSZ};
+	std::atomic<unsigned>                         rxMaxSpc_  {0};
 
 protected:
 	void syncUnlocked(bool purgeTx, bool purgeRx) {
@@ -266,6 +276,7 @@ protected:
 		txAck_ = 0; // RW by RX, RO by TX
 		rxReq_ = 0; // RW by RX, RO by TX, RO by REX
 		rxAck_ = 0; // WO by RX, RW by TX, RO by REX
+		txWin_ = SEQWINSZ;
 		// Do NOT reset 'rexActive_': if the REX thread just has done a retransmission
 		// it will lock again and inspect the queue. If we reset rexActive_ here we
 		// would create a race: the TX thread runs first it could add new packets to the
@@ -282,7 +293,7 @@ protected:
 			while ( ! txq_.empty() ) {
 				txq_.pop_front();
 			}
-			txSpc_.notify_one();
+			txSpc_.notify_all();
 		}
 		if ( purgeRx ) {
 			while ( ! rxq_.empty() ) {
@@ -294,16 +305,41 @@ protected:
 		unackedData_ = 0;
 	}
 
-	void sendSyn() {
-		MsgWrapper m = msgAlloc();
+	void sendSyn(MsgWrapper m, std::unique_lock<std::mutex> &l, MsgWrapper *mp = nullptr) {
 		m.setTyp( MsgType::SYN );
 		m.setReq( txReq_ );
-		m.setAck( rxAck_ );
+		prepReply(m);
+		l.unlock();
 		chnl_->sndMsg(m);
+		if ( mp ) {
+			*mp = msgAlloc();
+		}
+		l.lock();
+	}
+
+	size_t rxQSpace() const {
+		size_t spc = rxQSize_ - rxq_.size();
+		if ( spc > SEQWINSZ ) {
+			spc = SEQWINSZ;
+		}
+		return spc;
+	}
+
+	void prepReply(MsgWrapper m) {
+		rxAck_ = rxReq_;
+		rxSpc_ = rxQSpace();
+		if ( rxSpc_ < rxMinSpc_.load(std::memory_order_relaxed) ) {
+			rxMinSpc_.store(rxSpc_, std::memory_order_relaxed);
+		}
+		if ( rxSpc_ > rxMaxSpc_.load(std::memory_order_relaxed) ) {
+			rxMaxSpc_.store(rxSpc_, std::memory_order_relaxed);
+		}
+		m.setAck( rxReq_ );
+		m.setWin( rxSpc_ );
 	}
 
 public:
-	Link(ChannelPtr chnl, size_t txQSize = 2) : chnl_(chnl), txQSize_(txQSize) {}
+	Link(ChannelPtr chnl, size_t txQSize = 2, size_t rxQSize = SEQWINSZ) : chnl_(chnl), txQSize_(txQSize), rxQSize_(rxQSize) {}
 
 	virtual Duration getAckTimeout() const {
 		return ackTimeout_;
@@ -351,6 +387,8 @@ public:
 
 	// returns nullptr if the link has been shut down
 	virtual MsgWrapper pop() {
+		MsgWrapper m;
+		{
 		std::unique_lock<std::mutex> l(mtx_);
 		while ( running_ && rxq_.empty() ) {
 			rxDat_.wait(l);
@@ -358,15 +396,18 @@ public:
 		if ( ! running_ ) {
 			return MsgWrapper();
 		}
-		MsgWrapper m = rxq_.front();
+		m = rxq_.front();
 		rxq_.pop_front();
+		}
+		// notify TX that rx space has changed
+		txRdy_.notify_all();
 		return m;
 	}
 
 	virtual void send(MsgWrapper m) {
 		if ( m ) {
 			m.setTyp( MsgType::DATA );
-			bool notifyTx;
+			bool notifyTx = false;
 			{
 			std::unique_lock<std::mutex> l(mtx_);
 			while ( running_ && (txq_.size() >= txQSize_ ) ) {
@@ -380,7 +421,7 @@ public:
 			txq_.push_back(m);
 			}
 			if ( notifyTx ) {
-				txRdy_.notify_one();
+				txRdy_.notify_all();
 			}
 		}
 	}
@@ -393,19 +434,14 @@ public:
 	// other station is passive and only synchronizes
 	// when requested by the master.
 	virtual void sync() {
+		MsgWrapper m = msgAlloc();
 		std::unique_lock<std::mutex> l(mtx_);
 		syncUnlocked(false, true);
 		// stop TX
 		synActive_ = true;
 		while ( synActive_ ) {
-			// after unlocking
-			//  - no TX may happen (synActive_ block TX thread)
-			//  - no REX may happen ( rex_ queue is empty)
-			//  - RX knows to toss packets until SYN is received
-			l.unlock();
-			sendSyn();
-			l.lock();
-			// use txRdy condvar; tx thread is also waiting for synActive_ resetting
+			sendSyn(m, l, &m);
+			// use txRdy condvar; tx thread is also waiting for synActive_ being deasserted
 			txRdy_.wait_until(l, Timeout::clock::now() + rexTimeout_);
 		}
 	}
@@ -421,24 +457,29 @@ public:
 			bool wakeRex      = false;
 			bool wakeTx       = false;
 			bool wakeConsumer = false;
-			std::unique_lock<std::mutex> l(mtx_);
 			// syn processing
 			if ( MsgType::SYN == m.typ() ) {
+
+				MsgWrapper synMsg = msgAlloc();
+
+				std::unique_lock<std::mutex> l(mtx_);
+
 				if ( synActive_ ) {
 					// we issued a SYN and received a reply -- all done
 				} else {
 					// we received a SYN request; reset and send reply
 					syncUnlocked(false, false);
 					// synActive_ is now asserted; TX thread cannot send; REX queue is empty
-					l.unlock();
-					sendSyn();
-					l.lock();
+					sendSyn(synMsg, l);
 				}
 				synActive_ = false;
 				l.unlock();
 				txRdy_.notify_all(); // possibly, TX thread and syncRequest are waiting
 				continue;
 			}
+
+			std::unique_lock<std::mutex> l(mtx_);
+
 			if ( synActive_ ) {
 				// waiting for SYN reply; ditch everything until we do receive it
 				continue;
@@ -448,7 +489,7 @@ public:
 				// OK (normal case); ack is in the retransmission queue
 				//
 				// if window was full wake transmitter since we're going to make space
-				wakeTx  = ((txReq_ - txAck_) == SEQWINSZ);
+				wakeTx  = true;
 				// remove anything up to 'm.ack' from the retransmission queue
 				while ( ! rex_.empty() && (m.ack() - rex_.front().first.req()) < SEQWINSZ ) {
 					// if the retransmission queue was changed; wake the REX thread
@@ -471,6 +512,14 @@ public:
 					fprintf(debug_, "RX Out of order ACK ?? %u, txReq %u, txAck %u\n", m.ack().toU(), txReq_.toU(), txAck_.toU());
 				}
 			}
+			// update window (even if ACK was ignored)
+			if ( m.win() != txWin_ ) {
+				wakeTx = true;
+				if ( txWin_ == 0 ) {
+					wakeRex = true;
+				}
+				txWin_ = m.win();
+			}
 
 			// req processing
 			//
@@ -479,24 +528,37 @@ public:
 				if ( debug_ ) {
 					fprintf(debug_, "RX ACK MSG r %u a %u; DROP\n", m.req().toU(), m.ack().toU());
 				}
-				++rxAckMsgs_;
+				rxAckMsgs_.fetch_add(1, std::memory_order_relaxed);
 			} else {
 				if ( m.req() == rxReq_ + 1 ) {
 					// New request, received in sequence
 					// immediate ACK if necessary
-					wakeConsumer = rxq_.empty();
-					rxq_.push_back(m);
-					++rxReq_;
-				        ++rxDatMsgs_;
-					wakeTx       = true;
-					if ( debug_ ) {
-						fprintf(debug_, "RX ACCEPT MSG r %u a %u\n", m.req().toU(), m.ack().toU());
+					if ( rxq_.size() < rxQSize_ ) {
+						wakeConsumer = rxq_.empty();
+						rxq_.push_back(m);
+						if ( rxq_.size() > maxqfil_.load( std::memory_order_relaxed) ) {
+							maxqfil_.store( rxq_.size(), std::memory_order_relaxed );
+						}
+						++rxReq_;
+						rxDatMsgs_.fetch_add(1, std::memory_order_relaxed);
+						wakeTx       = true;
+						if ( debug_ ) {
+							fprintf(debug_, "RX ACCEPT MSG r %u a %u\n", m.req().toU(), m.ack().toU());
+						}
+					} else {
+						rxDrpMsgs_.fetch_add(1, std::memory_order_relaxed);
+						if ( rxQSpace() != rxSpc_ ) {
+							wakeTx = true;
+						}
+						if ( debug_ ) {
+							fprintf(debug_, "RX DROP MSG r %u a %u\n", m.req().toU(), m.ack().toU());
+						}
 					}
 				} else {
 					// they haven't seen the ack to this? force
 					// retransmission of ack immediatelyl
 					//
-				        ++rxDrpMsgs_;
+				        rxDrpMsgs_.fetch_add(1, std::memory_order_relaxed);
 					rxAck_ = rxReq_ - 1;
 					wakeTx = true;
 					if ( debug_ ) {
@@ -505,14 +567,21 @@ public:
 				}
 			}
 			l.unlock();
+			if ( wakeConsumer ) {
+				// notify consumer first giving it a chance
+				// to readjust the queue size before ack and rxSpc
+				// are sent back. If the TX wins in the race for
+				// the mutex then instead of an unchanged rxSpc
+				// the peer first gets ACK with a reduced window
+				// followed by an ACKONLY (or DATA) with the re-opened
+				// rxSpc....
+				rxDat_.notify_all();
+			}
 			if ( wakeRex ) {
 				rexAdj_.notify_one();
 			}
 			if ( wakeTx ) {
-				txRdy_.notify_one();
-			}
-			if ( wakeConsumer ) {
-				rxDat_.notify_one();
+				txRdy_.notify_all();
 			}
 		}
 	}
@@ -528,7 +597,7 @@ public:
 			MsgWrapper m;
 			{
 				std::unique_lock<std::mutex> l(mtx_);
-				while ( running_ && (rex_.empty() || (Timeout::clock::now() < rex_.front().second)) ) {
+				while ( running_ && (rex_.empty() || (Timeout::clock::now() < rex_.front().second) || (txWin_ == 0))) {
 					if ( rex_.empty() ) {
 						rexAdj_.wait(l);
 					} else {
@@ -545,6 +614,9 @@ public:
 				rexActive_     = true;
 				SeqNo   rexReq = rex_.front().first.req(); // first REQ to retransmit
 				SeqNo   rexLst = rex_.back().first.req();  // last REQ to retransmit
+				if ( rexLst - rexReq >= txWin_ ) {
+					rexLst = rexReq + txWin_ - 1;
+				}
 				--rexReq; // re-decrement
 				do {
 					++rexReq;
@@ -555,12 +627,11 @@ public:
 							MsgWrapper m = it->first;
 							// update the ACK field; we may have seen more REQs since
 							// sending the original
-							rxAck_ = rxReq_;
-							m.setAck( rxReq_ );
+							prepReply(m);
 							if ( debug_ ) {
 								fprintf(debug_, "REX REQ %u, ACK %u\n", m.req().toU(), m.ack().toU());
 							}
-							++txRexMsgs_;
+							txRexMsgs_.fetch_add(1, std::memory_order_relaxed);
 							l.unlock();
 							chnl_->sndMsg(m);
 							l.lock();
@@ -581,7 +652,7 @@ public:
 				} while ( rexReq != rexLst );
 				rexActive_ = false;
 			}
-			txRdy_.notify_one(); // in case they waited for rexActive_ to become false
+			txRdy_.notify_all(); // in case they waited for rexActive_ to become false
 		}
 	}
 
@@ -591,7 +662,12 @@ public:
 		// to acquire another reference to prevent destruction
 		auto ref = shared_from_this();
 
+		MsgWrapper mPreAlloced = msgAlloc();
+
 		while ( 1 ) {
+			if ( ! mPreAlloced ) {
+				mPreAlloced = msgAlloc();
+			}
 			std::unique_lock<std::mutex> l(mtx_);
 			bool canSend;
 			// wait until there is
@@ -609,20 +685,20 @@ public:
 				// sending not blocked
 				canSend = ! rexActive_ && ! synActive_;
 				// AND TX window open
-				canSend = canSend && ((txReq_ - txAck_) < SEQWINSZ);
+				canSend = canSend && ((txReq_ - txAck_) < txWin_);
 				// AND there is something to send
 				canSend = canSend && ! txq_.empty();
 				if ( DATWINSZ ) {
 					// AND txdata fits (if DATWINSZ is enabled)
 					canSend = canSend && (txq_.front().size() + unackedData_ <= DATWINSZ);
 				}
-				if ( canSend || (rxReq_ != rxAck_) ) {
+				if ( canSend || (rxReq_ != rxAck_) || (rxQSpace() != rxSpc_) ) {
 					break;
 				}
 				if ( std::chrono::milliseconds(0) == ackTimeout_ ) {
 					txRdy_.wait(l);
 				} else if ( std::cv_status::timeout == txRdy_.wait_for(l, ackTimeout_ ) ) {
-					printf("Tx run timeout\n");
+					//printf("Tx run timeout\n");
 					break; // send empty ACK
 				}
 			}
@@ -630,24 +706,26 @@ public:
 			bool noRex   = false;
 			MsgWrapper m;
 			if ( ! canSend ) {
-				m      = msgAlloc();
+				m      = mPreAlloced;
+				mPreAlloced.reset();
+
 				m.setTyp( MsgType::ACKONLY );
 				// pure ACK messages are not retransmitted
-				++txAckMsgs_;
+				txAckMsgs_.fetch_add(1, std::memory_order_relaxed);
 				noRex  = true;
 			} else {
 				m      = txq_.front();
 				txq_.pop_front();
 				// step tx sequency number
 				++txReq_;
-				++txDatMsgs_;
+				txDatMsgs_.fetch_add(1, std::memory_order_relaxed);
 				if ( DATWINSZ ) {
 					unackedData_ += m.size();
 				}
 			}
 			m.setReq( txReq_ );
-			rxAck_ = rxReq_; // update rxAck_
-			m.setAck( rxReq_ );
+			// update rx ACK and WIN
+			prepReply(m);
 			bool wakeRex = false;
 			if ( ! noRex ) {
 				// schedule retransmission
@@ -661,7 +739,7 @@ public:
 				rexAdj_.notify_one();
 			}
 			if ( ! noRex ) {
-				txSpc_.notify_one();
+				txSpc_.notify_all();
 			}
 		}
 	bail:
@@ -669,13 +747,26 @@ public:
 		do {} while (0);
 	}
 
+	unsigned txDatMsgs() const { return txDatMsgs_.load(std::memory_order_relaxed); }
+	unsigned txRexMsgs() const { return txRexMsgs_.load(std::memory_order_relaxed); }
+	unsigned txAckMsgs() const { return txAckMsgs_.load(std::memory_order_relaxed); }
+	unsigned rxDatMsgs() const { return rxDatMsgs_.load(std::memory_order_relaxed); }
+	unsigned rxDrpMsgs() const { return rxDrpMsgs_.load(std::memory_order_relaxed); }
+	unsigned rxAckMsgs() const { return rxAckMsgs_.load(std::memory_order_relaxed); }
+	unsigned   maxqfil() const { return maxqfil_.load(std::memory_order_relaxed); }
+	unsigned  rxMinSpc() const { return rxMinSpc_.load(std::memory_order_relaxed); }
+	unsigned  rxMaxSpc() const { return rxMaxSpc_.load(std::memory_order_relaxed); }
+
 	virtual void printStatistics(FILE *f = ::stdout) {
-		fprintf(f, "TX messages sent         : %u\n", txDatMsgs_.load(std::memory_order_relaxed));
-		fprintf(f, "TX messages retransmitted: %u\n", txRexMsgs_.load(std::memory_order_relaxed));
-		fprintf(f, "TX ACK only sent         : %u\n", txAckMsgs_.load(std::memory_order_relaxed));
-		fprintf(f, "RX messages received     : %u\n", rxDatMsgs_.load(std::memory_order_relaxed));
-		fprintf(f, "RX messages dropped      : %u\n", rxDrpMsgs_.load(std::memory_order_relaxed));
-		fprintf(f, "RX ACK only received     : %u\n", rxAckMsgs_.load(std::memory_order_relaxed));
+		fprintf(f, "TX messages sent         : %u\n", txDatMsgs());
+		fprintf(f, "TX messages retransmitted: %u\n", txRexMsgs());
+		fprintf(f, "TX ACK only sent         : %u\n", txAckMsgs());
+		fprintf(f, "RX messages received     : %u\n", rxDatMsgs());
+		fprintf(f, "RX messages dropped      : %u\n", rxDrpMsgs());
+		fprintf(f, "RX ACK only received     : %u\n", rxAckMsgs());
+		fprintf(f, "RX MAX queue filled      : %u\n",   maxqfil());
+		fprintf(f, "RX MIN space             : %u\n",  rxMinSpc());
+		fprintf(f, "RX MAX space             : %u\n",  rxMaxSpc());
 	}
 
 	// setting to nullptr disables the feature
