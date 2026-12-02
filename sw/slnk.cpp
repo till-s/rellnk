@@ -1,4 +1,5 @@
 #include <ReliableLink.hpp>
+#include <getopt.h>
 
 //#define DBGPRINTF(args...) do {printf(args);} while (0)
 #define DBGPRINTF(args...) do {} while (0)
@@ -11,13 +12,14 @@ struct Header {
 
 	SeqNo   req_;
 	SeqNo   ack_;
+	uint8_t win_;
 	MsgType typ_;
 
 };
 
 struct Msg : Header {
-	int pld;
-	int idx;
+	unsigned pld;
+	int      idx;
 
 };
 
@@ -34,12 +36,14 @@ struct MsgWrapper : public std::shared_ptr<Msg> {
 		return *this;
 	}
 
-	void setReq(const SeqNo &x) { get()->req_ = x; }
-	void setAck(const SeqNo &x) { get()->ack_ = x; }
+	void setReq(const SeqNo & x) { get()->req_ = x; }
+	void setAck(const SeqNo & x) { get()->ack_ = x; }
+	void setWin(const uint8_t x) { get()->win_ = x; }
 	void setTyp(MsgType x) { get()->typ_ = x; }
 
-	const SeqNo &req() const { return get()->req_; }
-	const SeqNo &ack() const { return get()->ack_; }
+	const SeqNo & req() const { return get()->req_; }
+	const SeqNo & ack() const { return get()->ack_; }
+	const uint8_t win() const { return get()->win_; }
 	MsgType typ()      const { return get()->typ_; }
     size_t size()      const { return get()->pld;  }
 };
@@ -147,12 +151,17 @@ public:
 class QChannel : public ReliableLink::Channel<MsgWrapper> {
 public:
 	using QPtr = std::shared_ptr<SyncQ<MsgWrapper>>;
+	enum class DropMode { NONE, RAND, ALL };
 private:
 	QPtr                            txq_, rxq_;
 	Rand                            rnd_;
+	DropMode                        drop_ { DropMode::RAND };
 public:
 	QChannel(QPtr txq, QPtr rxq, int seed) : txq_(txq), rxq_(rxq), rnd_(seed) {
 	}
+
+	DropMode getDropMode() const { return drop_; }
+	void     setDropMode(DropMode mode) { drop_ = mode; }
 
 	virtual MsgWrapper msgAlloc() override {
 		MsgWrapper m = std::make_shared<Msg>();
@@ -163,8 +172,8 @@ public:
 		int32_t r = rnd_();
 		DBGPRINTF("random %i\n", r);
 		// NOTE: lsbit is not really that random (state size 8) and led to a certain REQ always being dropped!
-		if ( true && !!(r & (1<<30)) ) {
-			DBGPRINTF("message posted random DROP REQ %u, ACK %u\n", m.req().toU(), m.ack().toU());
+		if ( (DropMode::RAND == drop_ && !!(r & (1<<30))) || DropMode::ALL == drop_ ) {
+			DBGPRINTF("message posted %sDROP REQ %u, ACK %u\n", DropMode::RAND == drop_ ? "random " : "", m.req().toU(), m.ack().toU());
 			return; // drop
 		}
 		DBGPRINTF("message posted REQ %u, ACK %u\n", m.req().toU(), m.ack().toU());
@@ -217,8 +226,10 @@ private:
 				throw std::runtime_error("Test FAILED - payload mismatch");
 			}
 		}
-		printf("Test PASSED\n");
-		fflush(stdout);
+		if ( loops_ > 0 ) {
+			printf("Test PASSED\n");
+			fflush(stdout);
+		}
 	}
 public:
 	void spawn() {
@@ -232,13 +243,52 @@ public:
 	}
 };
 
-int
-main()
+static void usage(const char *nm)
 {
-	QChannel::QPtr aq = std::make_shared<QChannel::QPtr::element_type>(2);
-	QChannel::QPtr bq = std::make_shared<QChannel::QPtr::element_type>(2);
-	LPtr l1 = std::make_shared<LPtr::element_type>(std::make_shared<QChannel>(aq, bq, 2));
-	LPtr l2 = std::make_shared<LPtr::element_type>(std::make_shared<QChannel>(bq, aq, 5));
+	printf("usage: %s [-h] [-l numPingPongLoops] [-r]\n", nm);;
+	printf("    -h: this message\n");
+	printf("    -r: switch off random packet drops\n");
+}
+
+int
+main(int argc, char **argv)
+{
+	int opt;
+	int numLoops = 100;
+	int *i_p;
+	int rv = 1;
+	QChannel::DropMode dropMode = QChannel::DropMode::RAND;
+
+	while ( (opt = getopt(argc, argv, "hrl:")) > 0 ) {
+		i_p = nullptr;
+		switch (opt) {
+			case 'h': rv = 0; // fall through
+			default: usage(argv[0]);
+				return rv;
+			case 'r': dropMode = QChannel::DropMode::NONE;
+				break;
+			case 'l': i_p = &numLoops;
+				break;
+		}
+		if ( i_p && 1 != sscanf(optarg, "%i", i_p)) {
+			fprintf(stderr, "ERROR: unable to scan option to arg -%c\n", opt);
+			return rv;
+		}
+	}
+	if ( numLoops < 0 ) {
+		numLoops = 0;
+	}
+
+	QChannel::QPtr q1to2 = std::make_shared<QChannel::QPtr::element_type>(2);
+	QChannel::QPtr q2to1 = std::make_shared<QChannel::QPtr::element_type>(2);
+	const size_t txQSize1to2 = 2;
+	const size_t txQSize2to1 = 5;
+	auto c1to2 = std::make_shared<QChannel>(q1to2, q2to1, txQSize1to2);
+	auto c2to1 = std::make_shared<QChannel>(q2to1, q1to2, txQSize2to1);
+	
+
+	LPtr l1 = std::make_shared<LPtr::element_type>(c1to2);
+	LPtr l2 = std::make_shared<LPtr::element_type>(c2to1);
 	std::thread rexTid1( &LPtr::element_type::rexRun, l1 );
 	std::thread rxTid1 ( &LPtr::element_type::rxRun,  l1 );
 	std::thread txTid1 ( &LPtr::element_type::txRun,  l1 );
@@ -247,14 +297,31 @@ main()
 	std::thread rxTid2 ( &LPtr::element_type::rxRun,  l2 );
 	std::thread txTid2 ( &LPtr::element_type::txRun,  l2 );
 
-	Checker check1(l1, l2, 123,  100);
-	Checker check2(l2, l1, 1023, 100);
-	check1.spawn();
-	check2.spawn();
-	check1.join();
-	check2.join();
+	c1to2->setDropMode(dropMode);
+	c2to1->setDropMode(dropMode);
 
-	for (int i = 10; i < 13; ++i) {
+	if ( numLoops > 0 ) {
+		Checker check1(l1, l2, 123,  numLoops);
+		Checker check2(l2, l1, 1023, numLoops);
+		check1.spawn();
+		check2.spawn();
+		check1.join();
+		check2.join();
+	}
+
+	// Proceed to test throttling; switch of packet dropping
+	c1to2->setDropMode(QChannel::DropMode::NONE);
+	c2to1->setDropMode(QChannel::DropMode::NONE);
+
+	l1->sync();
+
+	unsigned rexCnt = l1->txRexMsgs();
+	unsigned drpCnt = l2->rxDrpMsgs();
+
+	// fill tx window and queue; the receiver should fill its RX queue and
+	// then stop the transmitter. The TX then may still fill its TX queue but
+	// be throttled and not send anything.
+	for (unsigned i = 10; i < 10 + txQSize1to2 + LPtr::element_type::SEQWINSZ; ++i) {
 		auto m = l1->msgAlloc();
 		m->pld = i;
 		l1->send(m);
@@ -262,7 +329,14 @@ main()
 
 	fflush(stdout);
 
-	for (int i = 10; i < 13; ++i) {
+	// sleep a bit
+
+	std::this_thread::sleep_for(std::chrono::seconds(2));
+
+	// at this point the TX should be throttled, hold txQSize1to2 packets and
+	// SEQWINSZ packets should be in the receiver's RX queue
+
+	for (unsigned i = 10; i < 10 + txQSize1to2 + LPtr::element_type::SEQWINSZ; ++i) {
 		auto m = l2->pop();
 		if ( m->pld != i ) {
 			throw std::runtime_error("Test FAILED - payload mismatch (1)");
@@ -271,8 +345,16 @@ main()
 		fflush(stdout);
 	}
 
-	aq->shutdown();
-	bq->shutdown();
+	rexCnt = l1->txRexMsgs() - rexCnt;
+	drpCnt = l2->rxDrpMsgs() - drpCnt;
+
+	if ( 0 != rexCnt || 0 != drpCnt ) {
+		printf("dropped: %u (expected: 0), retransmitted: %u (expected: 0)\n", drpCnt, rexCnt);
+		throw std::runtime_error("Test FAILED - TX not properly throttled");
+	}
+
+	q1to2->shutdown();
+	q2to1->shutdown();
 	l1->shutdown();
 	l2->shutdown();
 
