@@ -66,11 +66,10 @@ struct SyncQ {
 		}
 		txRdy_.notify_all();
 		rxRdy_.notify_all();
-
 	}
 
 	void push(T el) {
-		bool notifyRx;
+		bool notifyRx = false;
 		{
 			std::unique_lock<std::mutex> l(mtx_);
 			while ( q_.size() >= qsz_ ) {
@@ -82,12 +81,19 @@ struct SyncQ {
 			}
 		}
 		if ( notifyRx ) {
-			rxRdy_.notify_one();
+			// must notify ALL poppers; otherwise there
+			// is a race:
+			//    - two poppers are blocked
+			//    - push item and unblock one popper
+			//    - push additional items
+			//    - unblocked popper pops one item
+			//    => second popper keeps waiting
+			rxRdy_.notify_all();
 		}
 	}
 
 	T pop() {
-		bool notifyTx;
+		bool notifyTx = false;
 		T el;
 		{
 			std::unique_lock<std::mutex> l(mtx_);
@@ -102,7 +108,14 @@ struct SyncQ {
 			q_.pop_front();
 		}
 		if ( notifyTx ) {
-			txRdy_.notify_one();
+			// must notify ALL pushers; otherwise there
+			// is a race:
+			//    - two pushers are blocked
+			//    - pop item and unblock one pusher
+			//    - pop additional items
+			//    - unblocked pusher pushes one item
+			//    => second pusher keeps waiting
+			txRdy_.notify_all();
 		}
 		return el;
 	}
