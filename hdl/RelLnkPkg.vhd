@@ -48,17 +48,25 @@ package RelLnkPkg is
    constant REL_LNK_MSG_ACK_C : RelLnkMsgType := to_unsigned(1, RelLnkMsgType'length);
    constant REL_LNK_MSG_SYN_C : RelLnkMsgType := to_unsigned(2, RelLnkMsgType'length);
 
-   function mkHdr1(constant req : RelLnkSeqNoExtType; constant ack : RelLnkSeqNoExtType; constant typ : RelLnkMsgType)
+   function mkHdr1(
+      constant req : RelLnkSeqNoExtType;
+      constant ack : RelLnkSeqNoExtType;
+      constant typ : RelLnkMsgType;
+      constant win : RelLnkSeqNoType)
    return std_logic_vector;
 
    subtype AckType is RelLnkSeqNoType;
    subtype ReqType is RelLnkSeqNoType;
+   subtype WinType is RelLnkSeqNoType;
 
    function hdrGetReq(constant x : std_logic_vector(7 downto 0))
    return ReqType;
 
    function hdrGetAck(constant x : std_logic_vector(7 downto 0))
    return AckType;
+
+   function hdrGetWin(constant x : std_logic_vector(7 downto 0))
+   return WinType;
 
    function hdrGetAckExtend(constant x : std_logic_vector(7 downto 0); constant ref : RelLnkSeqNoExtType)
    return RelLnkSeqNoExtType;
@@ -73,11 +81,23 @@ end package RelLnkPkg;
 
 package body RelLnkPkg is
 
-   function mkHdr1(constant req : RelLnkSeqNoExtType; constant ack : RelLnkSeqNoExtType; constant typ : RelLnkMsgType)
+   function mkHdr1(
+      constant req : RelLnkSeqNoExtType;
+      constant ack : RelLnkSeqNoExtType;
+      constant typ : RelLnkMsgType;
+      constant win : RelLnkSeqNoType)
    return std_logic_vector is
    begin
-      return std_logic_vector(resize(resize(req, ReqType'length) & resize(ack, AckType'length) & typ, 8));
+      return std_logic_vector(resize(win & resize(req, ReqType'length) & resize(ack, AckType'length) & typ, 8));
    end function mkHdr1;
+
+   function hdrGetWin(constant x : std_logic_vector(7 downto 0))
+   return WinType is
+      variable v : unsigned(x'range);
+   begin
+      v := shift_right(unsigned(x),  ReqType'length + AckType'length + RelLnkMsgType'length);
+      return WinType(resize(v, WinType'length));
+   end function hdrGetWin;
 
    function hdrGetReq(constant x : std_logic_vector(7 downto 0))
    return ReqType is

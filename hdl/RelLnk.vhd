@@ -57,6 +57,12 @@ entity RelLnk is
       HAVE_OOB_TX_G   : boolean := true;
       -- support OOB in RX path
       HAVE_OOB_RX_G   : boolean := true;
+      -- support fast-abort of retransmissions; if an ACK to a retransmission
+      -- is received then transmission of the ACKed packet is aborted immediately
+      -- (since it would be discarded by the peer). However, this requires
+      -- the downstream CRC and/or encoder to support 'jamming' a packet, i.e.,
+      -- mark it in a way so that the receiver rejects it.
+      FAST_REX_ABRT_G : boolean := false;
       SYN_MASTER_G    : boolean := false
    );
    port (
@@ -104,6 +110,11 @@ entity RelLnk is
       lstOutTx        : out std_logic;
       rdyOutTx        : in  std_logic;
 
+      -- a retransmission was aborted; used by
+      -- encoder/CRC to mark a packet as invalid (since
+      -- it is incomplete)
+      abtOutTx        : out std_logic;
+
       -- receive from unreliable channel
       datInpRx        : in  std_logic_vector(7 downto 0);
       vldInpRx        : in  std_logic;
@@ -148,7 +159,7 @@ architecture rtl of RelLnk is
    signal   rexFifoCmPtr : signed(LD_REX_FIFO_DEPTH_C downto 0);
 
 
-   type     TxStateType is (IDLE, TX_ACK, TX_HDR, TX_OOB, TX_PLD, REX_HDR, REX_PLD, REX_CLEAN, REX_RST_RPTR, REX_ABORT, COMMIT, TX_SYN);
+   type     TxStateType is (IDLE, TX_ACK, TX_HDR, TX_OOB, TX_PLD, REX_HDR, REX_OOB, REX_PLD, REX_CLEAN, REX_RST_RPTR, REX_ABORT, COMMIT, TX_SYN);
    type     RxStateType is (IDLE, DROP, STRIP_HDR, COPY_OOB, COPY_PLD, RX_SYN);
 
    type     Slv9Array   is array (natural range <>) of std_logic_vector(8 downto 0);
@@ -156,15 +167,20 @@ architecture rtl of RelLnk is
 
    type     RegType   is record
       txState           : TxStateType;
+      txOobOnly         : std_logic;
       rxState           : RxStateType;
+      rxOobOnly         : std_logic;
       txReq             : RelLnkSeqNoExtType;
       txAck             : RelLnkSeqNoExtType;
       txAckDly          : RelLnkSeqNoExtType;
       txOob             : std_logic_vector(7 downto 0);
+      txWin             : RelLnkSeqNoType;
       rxReq             : RelLnkSeqNoExtType;
       rxAck             : RelLnkSeqNoExtType;
       rxOob             : std_logic_vector(7 downto 0);
+      rxSpc             : RelLnkSeqNoType;
       rexReq            : RelLnkSeqNoExtType;
+      rexAck            : RelLnkSeqNoExtType;
       curTime           : RelLnkTimeoutType;
       sendAck           : signed(ALV_TIMEOUT_C'range);
       rexCmPtr          : signed(LD_REX_FIFO_DEPTH_C downto 0);
@@ -178,15 +194,20 @@ architecture rtl of RelLnk is
 
    constant REG_INIT_C : RegType := (
       txState           => IDLE,
+      txOobOnly         => '0',
       rxState           => IDLE,
+      rxOobOnly         => '0',
       txReq             => to_unsigned(0, RelLnkSeqNoExtType'length),
       txAck             => to_unsigned(0, RelLnkSeqNoExtType'length),
       txAckDly          => to_unsigned(0, RelLnkSeqNoExtType'length),
       txOob             => (others => '0'),
+      txWin             => to_unsigned(REL_LNK_WINSZ_G, RelLnkSeqNoExtType'length),
       rxReq             => to_unsigned(0, RelLnkSeqNoExtType'length),
       rxAck             => to_unsigned(0, RelLnkSeqNoExtType'length),
       rxOob             => (others => '0'),
+      rxSpc             => to_unsigned(REL_LNK_WINSZ_G, RelLnkSeqNoExtType'length),
       rexReq            => to_unsigned(0, RelLnkSeqNoExtType'length),
+      rexAck            => to_unsigned(0, RelLnkSeqNoExtType'length),
       curTime           => (others => '0'),
       sendAck           => ALV_TIMEOUT_C,
       rexCmPtr          => (others => '0'),
@@ -243,6 +264,16 @@ architecture rtl of RelLnk is
       return RelLnkSeqNoExtType(x(l downto r));
    end function getReqNo;
 
+   function rexExpired(constant state : in RegType; constant req: in RelLnkSeqNoExtType)
+   return boolean is
+   begin
+      -- the difference (modulo winsize + 1) 'txAck - rexAck' can run from 0..winsize
+      -- and 'req - rexAck' runs from 1..winsize. All entries where the 'relative ACK'
+      -- is bigger or equal to the 'relative REQ' are expired
+--      return state.txAck - req < REL_LNK_WINSZ_G;
+      return (state.txAck - state.rexAck) >= (req - state.rexAck);
+   end function rexExpired;
+
    signal   r           : RegType := REG_INIT_C;
    signal   rin         : RegType;
 
@@ -261,6 +292,7 @@ begin
    ) is
       variable v         : RegType;
       variable txDat     : std_logic_vector(7 downto 0);
+      variable abortTx   : std_logic;
    begin
       v             :=  r;
       fifoWrUndo    <= '0';
@@ -281,6 +313,7 @@ begin
       rexFifoWrUndo <= '0';
       datOutRx      <= datInpRx;
       lstOutRx      <= lstInpRx;
+      abortTx       := '0';
 
       v.curTime     := r.curTime + 1;
 
@@ -307,8 +340,10 @@ begin
                else
                   -- a redundant ack; ignore
                end if;
+               v.txWin     := hdrGetWin(datInpRx);
 
-               v.rxState := DROP;
+               v.rxState   := STRIP_HDR;
+               v.rxOobOnly := '1'; -- drop any payload by default; receive OOB only
 
                -- REQ processing
                if    ( hdrGetMsgType(datInpRx) = REL_LNK_MSG_ACK_C ) then
@@ -336,7 +371,7 @@ begin
                         -- while waiting for SYN discard but ACK
                         -- packets.
                      else
-                        v.rxState := STRIP_HDR;
+                        v.rxOobOnly := '0';
                      end if;
                   else
                      -- they might not have not seen rxReq; ensure we send an ACK
@@ -365,7 +400,8 @@ begin
             rdyInpRx <= '1';
             if ( vldInpRx = '1' ) then
                if ( lstInpRx = '1' ) then
-                  if ( not FAST_ACK_G ) then
+                  if ( not FAST_ACK_G and (r.rxOobOnly = '0') ) then
+                     -- update ACK only if we are not dropping (rxOobOnly)
                      v.txAck    := r.txAckDly;
                   end if;
                   v.rxState := IDLE;
@@ -373,7 +409,11 @@ begin
                   if ( HAVE_OOB_RX_G ) then
                      v.rxState := COPY_OOB;
                   else
-                     v.rxState := COPY_PLD;
+                     if ( r.rxOobOnly = '1' ) then
+                        v.rxState := DROP;
+                     else
+                        v.rxState := COPY_PLD;
+                     end if;
                   end if;
                end if;
             end if;
@@ -385,7 +425,11 @@ begin
                if ( lstInpRx = '1' ) then
                   v.rxState := IDLE;
                else
-                  v.rxState := COPY_PLD;
+                  if ( r.rxOobOnly = '1' ) then
+                     v.rxState := DROP;
+                  else
+                     v.rxState := COPY_PLD;
+                  end if;
                end if;
             end if;
 
@@ -413,28 +457,40 @@ begin
             if    ( SYN_MASTER_G and (r.syn = '1') ) then
                -- do nothing while SYN is in progress
             elsif ( (rexFifoEmpty = '0') and ( (r.txAck - getReqNo(rexFifoRdDat)) < REL_LNK_WINSZ_G ) ) then
-               -- cleanup the retransmission queue
-               v.txState  := REX_CLEAN;
-            elsif ( (rexFifoEmpty = '0' ) and (timeDiff(r.curTime, getTimeout(rexFifoRdDat)) >= 0) ) then
+               -- cleanup the retransmission queue; up to REL_LNK_WINSZ_G packets can be in the
+               -- retransmission queue with the oldest at the head, the difference (modulo winsize + 1)
+               -- runs from 0, 1, (winsize - 1). Any txAck - firstRexReq >= 0 means that some of the
+               -- initial rex entries have already been ACKed. Only txAck - firstRexReq < 0 which
+               -- means (modulo winsize + 1): txAck - firstRexReq >= REL_LNK_WINSZ indicates that the
+               -- entire retransmission is still valid.
+               v.txState    := REX_CLEAN;
+               v.rexAck     := getReqNo(rexFifoRdDat) - 1;
+            elsif ( (rexFifoEmpty = '0' ) and (timeDiff(r.curTime, getTimeout(rexFifoRdDat)) >= 0) and (r.txWin > 0) ) then
                -- retransmissions?
                v.txState    := REX_HDR;
                v.rexRdPtr   := r.fifoHoldPtr;
                v.rexReq     := getReqNo(rexFifoRdDat);
+               v.rexAck     := r.txAck;
                v.rexLstPtr  := getLstPtr(rexFifoRdDat);
                rexFifoRdEna <= '1';
-            elsif ( ((r.txReq - r.txAck) < REL_LNK_WINSZ_G) and ( (vldInpTx = '1') or (HAVE_OOB_TX_G and (oobInpTx /= r.txOob)) ) ) then
+            elsif ( ((r.txReq - r.txAck) < r.txWin) and (vldInpTx = '1') ) then
                -- step sequence number
                v.txReq   := r.txReq + 1;
                v.rxAck   := r.rxReq;
                v.txState := TX_HDR;
-            elsif ( r.rxReq /= r.rxAck or (r.sendAck < 0) ) then
+            elsif ( r.rxReq /= r.rxAck or (r.sendAck < 0) or (HAVE_OOB_TX_G and (oobInpTx /= r.txOob)) ) then
                v.rxAck   := r.rxReq;
                v.txState := TX_ACK;
             end if;
 
+
          when REX_CLEAN =>
             if ( rexFifoEmpty = '0' ) then
-               if ( (r.txAck - getReqNo(rexFifoRdDat)) < REL_LNK_WINSZ_G ) then
+               -- rexAck was the last ACK received when we decided to clean the REX queue
+               --  (rexReq - rexAck) runs from 1, 2... up to max. winsize
+               --  (txAck  - rexAck) can be  0, 1, 2, up to max. winsize [if all packets are already ACKED]
+               -- Thus, we can clean all packets where txAck - rexAck >= rexReq - rexAck
+               if ( rexExpired(r, getReqNo(rexFifoRdDat)) ) then
                   v.fifoHoldPtr := getLstPtr(rexFifoRdDat) + 1;
                   rexFifoRdEna  <= '1';
                   v.txState     := REX_RST_RPTR;
@@ -451,33 +507,41 @@ begin
             v.txState  := REX_CLEAN;
             -- next cycle will have spurious fifoEmpty because
             -- the fifo's read pipeline must be reloaded;
-            -- no problem in REX_CLEAN state
+            -- no problem in REX_CLEAN state (listens to *rex*FifoEmpty)
 
          when TX_ACK | TX_SYN =>
             -- pure ACK messages are not retransmitted
             if ( r.txState = TX_ACK ) then
-               txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_ACK_C);
+               txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_ACK_C, r.rxSpc);
             else
-               txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_SYN_C);
+               txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_SYN_C, r.rxSpc);
                -- reset the timeout; start timing once the message
                -- has been sent
                v.curTime := (others => '0');
             end if;
             v.sendAck := ALV_TIMEOUT_C;
             vldOutTx  <= '1';
-            lstOutTx  <= '1';
+            if ( not HAVE_OOB_TX_G ) then
+               lstOutTx  <= '1';
+            end if;
             if ( rdyOutTx = '1' ) then
-               v.txState := IDLE;
+               if ( not HAVE_OOB_TX_G ) then
+                  v.txState    := IDLE;
+               else
+                  v.txState    := TX_OOB;
+                  v.txOobOnly  := '1';
+               end if;
             end if;
 
          when TX_HDR =>
-            txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_DAT_C);
+            txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_DAT_C, r.rxSpc);
             v.sendAck := ALV_TIMEOUT_C;
             vldOutTx  <= '1';
             if ( rdyOutTx = '1' ) then
                fifoWrEna    <= '1';
                if ( HAVE_OOB_TX_G ) then
                   v.txState    := TX_OOB;
+                  v.txOobOnly  := '0';
                else
                   -- vldInpTx must be asserted (see IDLE)
                   v.txState    := TX_PLD;
@@ -489,15 +553,11 @@ begin
             v.txOob   := oobInpTx;
             vldOutTx  <= '1';
             if ( rdyOutTx = '1' ) then
-               fifoWrEna    <= '1';
-               if ( vldInpTx = '1' ) then
+               if ( (not r.txOobOnly and vldInpTx) = '1' ) then
                   v.txState    := TX_PLD;
                else
-                  lstOutTx <= '1';
-                  v.txState    := COMMIT;
-                  -- record write pointer of last byte
-                  rexFifoWrEna <= '1';
-                  v.rexCmPtr   := rexFifoWrPtr + 1;
+                  lstOutTx     <= '1';
+                  v.txState    := IDLE;
                end if;
             end if;
 
@@ -517,8 +577,8 @@ begin
             end if;
 
          when REX_HDR =>
-            if ( r.txAck - r.rexReq < REL_LNK_WINSZ_G ) then
-               -- already ACKED;
+            if ( rexExpired(r, r.rexReq) or ((r.rexReq - r.rexAck) > r.txWin) ) then
+               -- already ACKED - or TX win exhausted; abort. Once Idle the queue will be cleaned and restarted.
                v.txState     := REX_ABORT;
                -- must restore rexFifo entry - this will be cleaned, so just use the current time!
                rexFifoWrDat <= std_logic_vector(r.rexReq) & std_logic_vector(r.rexLstPtr) & std_logic_vector(r.curTime);
@@ -527,14 +587,26 @@ begin
                -- update ACK field; may have changed since
                -- we sent the original
                v.rxAck   := r.rxReq;
-               txDat     := mkHdr1(r.rexReq, v.rxAck, hdrGetMsgType(fifoRdDat));
+               txDat     := mkHdr1(r.rexReq, v.rxAck, hdrGetMsgType(fifoRdDat), r.rxSpc);
                v.sendAck := ALV_TIMEOUT_C;
                vldOutTx  <= not fifoEmpty; -- empty may temporarily assert
                if ( (not fifoEmpty and rdyOutTx) = '1' ) then
                   fifoRdEna  <= '1';
                   v.rexRdPtr := r.rexRdPtr + 1;
-                  v.txState  := REX_PLD;
+                  if ( HAVE_OOB_TX_G ) then
+                     v.txState  := REX_OOB;
+                  else
+                     v.txState  := REX_PLD;
+                  end if;
                end if;
+            end if;
+
+         when REX_OOB =>
+            txDat     := oobInpTx;
+            v.txOob   := oobInpTx;
+            vldOutTx  <= '1';
+            if ( rdyOutTx = '1' ) then
+               v.txState  := REX_PLD;
             end if;
 
          when REX_PLD =>
@@ -543,14 +615,18 @@ begin
             if ( (not fifoEmpty and rdyOutTx) = '1' ) then
                fifoRdEna  <= '1';
                v.rexRdPtr := r.rexRdPtr + 1;
-               if ( (r.rexLstPtr = r.rexRdPtr) or ((r.txAck - r.rexReq) < REL_LNK_WINSZ_G) ) then
+               if ( (r.rexLstPtr = r.rexRdPtr) or (FAST_REX_ABRT_G and rexExpired(r, r.rexReq)) ) then
                   lstOutTx     <= '1';
+                  if ( FAST_REX_ABRT_G and (r.rexLstPtr /= r.rexRdPtr) ) then
+                     -- rexExpired must have triggered
+                     abortTx := '1';
+                  end if;
 
                   -- successfully transmitted; store new timeout in REX fifo but don't commit in case
                   -- the retransmisions are aborted
                   rexFifoWrDat <= std_logic_vector(r.rexReq) & std_logic_vector(r.rexLstPtr) & std_logic_vector(r.curTime + REX_TIMEOUT_G);
                   rexFifoWrEna <= '1';
-                  if ( (r.txAck - r.rexReq < REL_LNK_WINSZ_G) or (r.rxState = RX_SYN) ) then
+                  if ( ( abortTx = '1' ) or (r.rxState = RX_SYN) ) then
                      -- abort; also if the RX has received a SYN don't keep retransmitting
 --                   report "REX ABORT";
                      v.txState     := REX_ABORT;
@@ -624,7 +700,7 @@ begin
 
       if ( r.rxState = RX_SYN ) then
          case ( r.txState ) is
-            when TX_ACK | TX_SYN | TX_HDR | TX_OOB | TX_PLD | REX_HDR | REX_PLD =>
+            when TX_ACK | TX_SYN | TX_HDR | TX_OOB | TX_PLD | REX_HDR | REX_OOB | REX_PLD =>
                -- don't interrupt ongoing transmission
             when IDLE | REX_CLEAN | REX_RST_RPTR | REX_ABORT | COMMIT =>
                -- reset hard
@@ -643,6 +719,7 @@ begin
       rexFifoCmPtr <= r.rexCmPtr;
       oobOutRx     <= r.rxOob;
       synAck       <= r.syn;
+      abtOutTx     <= abortTx;
 
       rin          <=  v;
    end process P_COMB;
