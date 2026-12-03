@@ -37,6 +37,8 @@
 #include <cstdlib>
 #include <chrono>
 #include <thread>
+#include <string>
+#include <type_traits>
 
 // Simple reliable full-duplex link
 //
@@ -216,6 +218,29 @@ public:
 
 template <typename MSG_WRAPPER, int LDDSZ = -1>
 class Link : public std::enable_shared_from_this<Link<MSG_WRAPPER,LDDSZ>> {
+protected:
+	// SFINAE check for MSG_WRAPPER::SEQWINSZ
+	template <typename T>
+	struct CHECK_SEQWINSZ {
+		// have SEQWINSZ and it is const uint8_t
+		template <typename TT>
+		static constexpr uint8_t check(decltype(TT::SEQWINSZ), std::is_same<decltype(TT::SEQWINSZ), const uint8_t>) {
+			static_assert(TT::SEQWINSZ <= TT::SeqNo::MASK);
+			return TT::SEQWINSZ;
+		}
+		// have SEQWINSZ but it has the wrong type
+		template <typename TT>
+		static constexpr uint8_t check(decltype(TT::SEQWINSZ), ...) {
+			static_assert(std::is_same<decltype(TT::SEQWINSZ), const uint8_t>::value); // SEQWINSZ must be const uint8_t
+			return TT::SeqNo::MASK;
+		}
+		// default -- use SeqNo::MASK
+		template <typename TT>
+		static constexpr uint8_t check(...) {
+			return TT::SeqNo::MASK;
+		}
+		static constexpr uint8_t value = check<T>(0, std::is_same<const uint8_t, const uint8_t>());
+	};
 public:
 	using MsgWrapper = MSG_WRAPPER;
 	using SeqNo      = typename MSG_WRAPPER::SeqNo;
@@ -225,7 +250,7 @@ public:
 	using Duration   = std::chrono::milliseconds;
 
 	static constexpr const int                    LDDATWINSZ = LDDSZ;
-	static constexpr const uint8_t                SEQWINSZ   = MSG_WRAPPER::SEQWINSZ;
+	static constexpr const uint8_t                SEQWINSZ   = CHECK_SEQWINSZ<MSG_WRAPPER>::value;
 	static constexpr const size_t                 DATWINSZ   = (LDDATWINSZ >= 0 ? (1<<LDDATWINSZ) : 0);
 
 	struct Config {
@@ -289,6 +314,7 @@ private:
 	const Config                                  config_;
 
 	std::atomic<FILE*>                            debug_ { nullptr };
+	std::string                                   debugPrefix_;
 
 	std::atomic<unsigned>                         txDatMsgs_ {0};
 	std::atomic<unsigned>                         txRexMsgs_ {0};
@@ -371,7 +397,7 @@ protected:
 	}
 
 public:
-	Link(ChannelPtr chnl, const Config &config = Config()) : config_(config) {
+	Link(ChannelPtr chnl, const Config &config = Config()) : chnl_(chnl), config_(config) {
 	}
 
 	virtual Duration getAckTimeout() const {
@@ -419,12 +445,18 @@ public:
 	}
 
 	// returns nullptr if the link has been shut down
-	virtual MsgWrapper pop() {
+	virtual MsgWrapper pop(Timeout *abs_time = nullptr) {
 		MsgWrapper m;
 		{
 		std::unique_lock<std::mutex> l(mtx_);
 		while ( running_ && rxq_.empty() ) {
-			rxDat_.wait(l);
+			if ( abs_time ) {
+				if ( std::cv_status::timeout == rxDat_.wait_until(l, *abs_time) ) {
+					return m;
+				}
+			} else {
+				rxDat_.wait(l);
+			}
 		}
 		if ( ! running_ ) {
 			return MsgWrapper();
@@ -534,7 +566,7 @@ public:
 						unackedData_ -= rex_.front().first.size();
 					}
 					if ( debug_ ) {
-						fprintf(debug_, "RX removed REQ %u ACK %u from rex q; unackedData %zu\n", rex_.front().first.req().toU(), rex_.front().first.ack().toU(), unackedData_);
+						fprintf(debug_, "%sRX removed REQ %u ACK %u from rex q; unackedData %zu\n", debugPrefix_.c_str(), rex_.front().first.req().toU(), rex_.front().first.ack().toU(), unackedData_);
 					}
 					rex_.pop_front();
 				}
@@ -542,7 +574,7 @@ public:
 			} else {
 				if ( debug_ ) {
 					// a redundant ACK for which we already have removed the retransmission; ignore
-					fprintf(debug_, "RX Out of order ACK ?? %u, txReq %u, txAck %u\n", m.ack().toU(), txReq_.toU(), txAck_.toU());
+					fprintf(debug_, "%sRX Out of order ACK ?? %u, txReq %u, txAck %u\n", debugPrefix_.c_str(), m.ack().toU(), txReq_.toU(), txAck_.toU());
 				}
 			}
 			// update window (even if ACK was ignored)
@@ -559,7 +591,7 @@ public:
 			if ( MsgType::ACKONLY == m.typ() ) {
 				// Ignore req number of ACKONLY message
 				if ( debug_ ) {
-					fprintf(debug_, "RX ACK MSG r %u a %u; DROP\n", m.req().toU(), m.ack().toU());
+					fprintf(debug_, "%sRX ACK MSG r %u a %u; DROP\n", debugPrefix_.c_str(), m.req().toU(), m.ack().toU());
 				}
 				rxAckMsgs_.fetch_add(1, std::memory_order_relaxed);
 			} else {
@@ -576,7 +608,7 @@ public:
 						rxDatMsgs_.fetch_add(1, std::memory_order_relaxed);
 						wakeTx       = true;
 						if ( debug_ ) {
-							fprintf(debug_, "RX ACCEPT MSG r %u a %u\n", m.req().toU(), m.ack().toU());
+							fprintf(debug_, "%sRX ACCEPT MSG r %u a %u\n", debugPrefix_.c_str(), m.req().toU(), m.ack().toU());
 						}
 					} else {
 						rxDrpMsgs_.fetch_add(1, std::memory_order_relaxed);
@@ -584,7 +616,7 @@ public:
 							wakeTx = true;
 						}
 						if ( debug_ ) {
-							fprintf(debug_, "RX DROP MSG r %u a %u\n", m.req().toU(), m.ack().toU());
+							fprintf(debug_, "%sRX DROP MSG r %u a %u\n", debugPrefix_.c_str(), m.req().toU(), m.ack().toU());
 						}
 					}
 				} else {
@@ -595,7 +627,7 @@ public:
 					rxAck_ = rxReq_ - 1;
 					wakeTx = true;
 					if ( debug_ ) {
-						fprintf(debug_, "RX Redundant REQ %u ACK %u; DROP\n", m.req().toU(), m.ack().toU());
+						fprintf(debug_, "%sRX Redundant REQ %u ACK %u; DROP\n", debugPrefix_.c_str(), m.req().toU(), m.ack().toU());
 					}
 				}
 			}
@@ -662,7 +694,7 @@ public:
 							// sending the original
 							prepReply(m);
 							if ( debug_ ) {
-								fprintf(debug_, "REX REQ %u, ACK %u\n", m.req().toU(), m.ack().toU());
+								fprintf(debug_, "%sREX REQ %u, ACK %u\n", debugPrefix_.c_str(), m.req().toU(), m.ack().toU());
 							}
 							txRexMsgs_.fetch_add(1, std::memory_order_relaxed);
 							l.unlock();
@@ -674,7 +706,7 @@ public:
 									// still there; adjust the timeout
 									it->second = Timeout::clock::now() + rexTimeout_;
 									if ( debug_ ) {
-										fprintf(debug_, "REX readjusted timeout REQ %u, ACK %u\n", it->first.req().toU(), it->first.ack().toU());
+										fprintf(debug_, "%sREX readjusted timeout REQ %u, ACK %u\n", debugPrefix_.c_str(), it->first.req().toU(), it->first.ack().toU());
 									}
 									break;
 								}
@@ -735,7 +767,6 @@ public:
 					break; // send empty ACK
 				}
 			}
-			//printf("TX q empty %u, rxReq_ %u, rxAck_ %u\n", txq_.empty(), rxReq_, rxAck_);
 			bool noRex   = false;
 			MsgWrapper m;
 			if ( ! canSend ) {
@@ -746,6 +777,9 @@ public:
 				// pure ACK messages are not retransmitted
 				txAckMsgs_.fetch_add(1, std::memory_order_relaxed);
 				noRex  = true;
+				if ( debug_ ) {
+					fprintf(debug_, "%sTX ACKONLY REQ %u, ACK %u\n", debugPrefix_.c_str(), txReq_.toU(), rxReq_.toU()); // rxReq_ goes into ACK
+				}
 			} else {
 				m      = txq_.front();
 				txq_.pop_front();
@@ -754,6 +788,9 @@ public:
 				txDatMsgs_.fetch_add(1, std::memory_order_relaxed);
 				if ( DATWINSZ ) {
 					unackedData_ += m.size();
+				}
+				if ( debug_ ) {
+					fprintf(debug_, "%sTX DATA REQ %u, ACK %u\n", debugPrefix_.c_str(), txReq_.toU(), rxReq_.toU()); // rxReq_ goes into ACK
 				}
 			}
 			m.setReq( txReq_ );
@@ -803,8 +840,9 @@ public:
 	}
 
 	// setting to nullptr disables the feature
-	virtual void setDebug(FILE *f = stdout) {
-		debug_ = f;
+	virtual void setDebug(FILE *f = stdout, const std::string &prefix=std::string()) {
+		debug_       = f;
+		debugPrefix_ = prefix;
 	}
 
 };
