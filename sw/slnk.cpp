@@ -1,8 +1,13 @@
 #include <ReliableLink.hpp>
 #include <getopt.h>
 
-//#define DBGPRINTF(args...) do {printf(args);} while (0)
+#include <atomic>
+
+#if 0
+#define DBGPRINTF(args...) do {printf(args);} while (0)
+#else
 #define DBGPRINTF(args...) do {} while (0)
+#endif
 
 using namespace ReliableLink;
 
@@ -26,7 +31,7 @@ struct Msg : Header {
 struct MsgWrapper : public std::shared_ptr<Msg> {
 	using SeqNo  = Msg::SeqNo;
 	using MsgPtr = MsgWrapper;
-	static constexpr uint8_t SEQWINSZ = SeqNo::MASK;
+	static constexpr uint8_t SEQWINSZ = 2;
 
 	MsgWrapper() = default;
 
@@ -56,14 +61,42 @@ struct SyncQ {
 	std::condition_variable         rxRdy_;
 	std::mutex                      mtx_;
 	size_t                          qsz_;
-	bool                            running_;
+	bool                            running_{true};
+	bool                            txPause_{false};
+	bool                            rxPause_{false};
 
-	SyncQ(size_t qsz) : qsz_(qsz), running_(true) {}
+	SyncQ(size_t qsz) : qsz_(qsz) {}
+
+	void txPause(bool val) {
+		bool notify;
+		{
+		std::unique_lock<std::mutex> l(mtx_);
+		notify = (txPause_ && !val);
+		txPause_ = val;
+		}
+		if ( notify ) {
+			txRdy_.notify_all();
+		}
+	}
+
+	void rxPause(bool val) {
+		bool notify;
+		{
+		std::unique_lock<std::mutex> l(mtx_);
+		notify = (rxPause_ && !val);
+		rxPause_ = val;
+		}
+		if ( notify ) {
+			rxRdy_.notify_all();
+		}
+	}
 
 	void shutdown() {
 		{
 		std::unique_lock<std::mutex> l(mtx_);
 		running_ = false;
+		txPause_ = false;
+		rxPause_ = false;
 		// purge queue; this unblocks 'push' waiting for the queue to drain
 		while ( ! q_.empty() ) {
 			q_.pop_front();
@@ -77,7 +110,7 @@ struct SyncQ {
 		bool notifyRx = false;
 		{
 			std::unique_lock<std::mutex> l(mtx_);
-			while ( q_.size() >= qsz_ ) {
+			while ( q_.size() >= qsz_ or txPause_ ) {
 				txRdy_.wait(l);
 			}
 			if ( running_ ) {
@@ -102,7 +135,7 @@ struct SyncQ {
 		T el;
 		{
 			std::unique_lock<std::mutex> l(mtx_);
-			while ( q_.empty() && running_ ) {
+			while ( (q_.empty() or rxPause_) && running_  ) {
 				rxRdy_.wait(l);
 			}
 			if ( ! running_ ) {
@@ -152,28 +185,50 @@ public:
 class QChannel : public ReliableLink::Channel<MsgWrapper> {
 public:
 	using QPtr = std::shared_ptr<SyncQ<MsgWrapper>>;
-	enum class DropMode { NONE, RAND, ALL };
+	enum class DropMode { NONE, RAND, ALL, NTH };
 private:
 	QPtr                            txq_, rxq_;
 	Rand                            rnd_;
 	DropMode                        drop_ { DropMode::RAND };
+	std::atomic<int>                dropN_{ -1 };
 public:
 	QChannel(QPtr txq, QPtr rxq, int seed) : txq_(txq), rxq_(rxq), rnd_(seed) {
 	}
 
-	DropMode getDropMode() const { return drop_; }
-	void     setDropMode(DropMode mode) { drop_ = mode; }
+	DropMode getDropMode() const {
+		return drop_;
+	}
+	
+	void     setDropMode(DropMode mode, int val = 0) {
+		drop_ = mode;
+		if ( DropMode::NTH == drop_ ) {
+			dropN_ = val;
+		}
+	}
 
 	virtual MsgWrapper msgAlloc() override {
 		MsgWrapper m = std::make_shared<Msg>();
 		return m;
 	}
 
+	virtual void rxPause(bool val) {
+		// pause TX side of queue
+		rxq_->txPause(val);
+	}
+
+	virtual void txPause(bool val) {
+		txq_->txPause(val);
+	}
+
 	virtual void sndMsg(MsgWrapper m) override {
 		int32_t r = rnd_();
 		DBGPRINTF("random %i\n", r);
 		// NOTE: lsbit is not really that random (state size 8) and led to a certain REQ always being dropped!
-		if ( (DropMode::RAND == drop_ && !!(r & (1<<30))) || DropMode::ALL == drop_ ) {
+		if ( dropN_ >= 0 ) {
+			// ignore race (value being set right now from other thread)
+			--dropN_;
+		}
+		if ( (DropMode::RAND == drop_ && !!(r & (1<<30))) || (DropMode::ALL == drop_) || ((DropMode::NTH == drop_) && (0 == dropN_)) ) {
 			DBGPRINTF("message posted %sDROP REQ %u, ACK %u\n", DropMode::RAND == drop_ ? "random " : "", m.req().toU(), m.ack().toU());
 			return; // drop
 		}
@@ -193,6 +248,7 @@ public:
 };
 
 using LPtr = std::shared_ptr<ReliableLink::Link<MsgWrapper,6>>;
+using Timeout = LPtr::element_type::Timeout;
 
 class Checker {
 	LPtr   ltx_;
@@ -301,6 +357,8 @@ main(int argc, char **argv)
 	c1to2->setDropMode(dropMode);
 	c2to1->setDropMode(dropMode);
 
+	printf("SEQWINSZ: %u\n", l1->SEQWINSZ);
+
 	if ( numLoops > 0 ) {
 		Checker check1(l1, l2, 123,  numLoops);
 		Checker check2(l2, l1, 1023, numLoops);
@@ -337,8 +395,12 @@ main(int argc, char **argv)
 	// at this point the TX should be throttled, hold txQSize1to2 packets and
 	// SEQWINSZ packets should be in the receiver's RX queue
 
+	Timeout timeout = Timeout::clock::now() + std::chrono::milliseconds(500);
 	for (unsigned i = 10; i < 10 + txQSize1to2 + LPtr::element_type::SEQWINSZ; ++i) {
-		auto m = l2->pop();
+		auto m = l2->pop(&timeout);
+		if ( ! m ) {
+			throw std::runtime_error("Test FAILED (timeout) - expected data not received!");
+		}
 		if ( m->pld != i ) {
 			throw std::runtime_error("Test FAILED - payload mismatch (1)");
 		}
@@ -352,6 +414,36 @@ main(int argc, char **argv)
 	if ( 0 != rexCnt || 0 != drpCnt ) {
 		printf("dropped: %u (expected: 0), retransmitted: %u (expected: 0)\n", drpCnt, rexCnt);
 		throw std::runtime_error("Test FAILED - TX not properly throttled");
+	}
+
+	l1->sync();
+	// Test cleanup of REX queue
+	// drop second frame but receive one ack
+	c1to2->setDropMode(QChannel::DropMode::NTH, 2);
+	c2to1->setDropMode(QChannel::DropMode::NONE);
+	// stop ACK
+	c2to1->txPause(true);
+	//l1->setDebug(stdout, "L1: ");
+	//l2->setDebug(stdout, "L2: ");
+	// fill REX AND TX queue (only then we are sure the packets are actually in the REX queue)
+	for (unsigned i = 10; i < 10 + txQSize1to2 + LPtr::element_type::SEQWINSZ; ++i) {
+		auto m = l1->msgAlloc();
+		m->pld = i;
+		l1->send(m);
+	}
+	// allow ack to pass
+	c2to1->txPause(false);
+	timeout = Timeout::clock::now() + l1->getRexTimeout()*4;
+	for (unsigned i = 10; i < 10 + txQSize1to2 + LPtr::element_type::SEQWINSZ; ++i) {
+		auto m = l2->pop(&timeout);
+		if ( !m ) {
+			throw std::runtime_error("Test FAILED (timeout) - expected data not received!");
+		}
+		if ( m->pld != i ) {
+			throw std::runtime_error("Test FAILED - payload mismatch (1)");
+		}
+		printf("Got SEQ %i\n", m->pld);
+		fflush(stdout);
 	}
 
 	q1to2->shutdown();
@@ -370,4 +462,7 @@ main(int argc, char **argv)
 	rexTid2.join();
 	rxTid2.join();
 	txTid2.join();
+
+	printf("All Tests PASSED\n");
+	return 0;
 }
