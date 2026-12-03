@@ -267,10 +267,27 @@ architecture rtl of RelLnk is
    function rexExpired(constant state : in RegType; constant req: in RelLnkSeqNoExtType)
    return boolean is
    begin
-      -- the difference (modulo winsize + 1) 'txAck - rexAck' can run from 0..winsize
+      -- NOTE: the simple algorithm:
+      --
+      --        return state.txAck - req < REL_LNK_WINSZ_C;
+      --
+      -- can be used when cleaning the queue (as the software implementation does)
+      -- because walking the queue is terminated when txAck - req == -1 (mod. WINSZ)
+      -- However, when we walk the REX queue for actual retransmission and want
+      -- to check if a particular entry has expired then we might have passed
+      -- the (-1) difference which serves as a sentinel when cleaning:
+      -- E.g., if txACK = 0 and the REX queue contains rexREQs = 1, 2, 3 then
+      -- reaching rexREQ = 2 would find txACK - rexREQ = -2  which would result
+      -- in the REQ being deemed expired - even though it is not.
+      --
+      -- Even with the flawed expiration test the entity still worked; the false-positive
+      -- would prematurely go through REX_ABORT, then do a clean (where the test works
+      -- fine) and eventually a new retransmission. I.e., retransmissions were never
+      -- chained.
+      --
+      -- The difference (modulo winsize + 1) of 'txAck - rexAck' can run from 0..winsize
       -- and 'req - rexAck' runs from 1..winsize. All entries where the 'relative ACK'
       -- is bigger or equal to the 'relative REQ' are expired
---      return state.txAck - req < REL_LNK_WINSZ_G;
       return (state.txAck - state.rexAck) >= (req - state.rexAck);
    end function rexExpired;
 
