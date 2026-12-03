@@ -93,6 +93,9 @@ entity RelLnk is
       --       'rdyOutRx' is asserted for the remainder
       --       of the packet internally.
       abtOutRx        : in  std_logic := '0';
+      -- number of packets that can currently be accepted;
+      -- can be used to throttle traffic.
+      spcOutRx        : in  RelLnkSeqNoType := to_unsigned(REL_LNK_WINSZ_G, RelLnkSeqNoType'length);
 
       oobOutRx        : out std_logic_vector(7 downto 0);
 
@@ -130,8 +133,13 @@ architecture rtl of RelLnk is
    -- timeouts to the current time - otherwise there might be a roll-over
    -- at some point!
 
-   constant LD_REX_FIFO_DEPTH_C : natural := RelLnkSeqNoType'length;
-   constant ALV_TIMEOUT_C       : signed(ALV_TIMEOUT_G'length downto 0) := signed(resize(ALV_TIMEOUT_G, ALV_TIMEOUT_G'length + 1));
+   subtype  AliveTimeoutType   is signed(ALV_TIMEOUT_G'length downto 0);
+   subtype  FifoPtrType        is signed(LD_FIFO_DEPTH_G downto 0);
+
+   constant LD_REX_FIFO_DEPTH_C : natural          := RelLnkSeqNoType'length;
+   constant KEEPALV_TIMEOUT_C   : AliveTimeoutType := AliveTimeoutType(resize(ALV_TIMEOUT_G, AliveTimeoutType'length));
+   constant REX_FIFO_WIDTH_C    : natural          := RelLnkSeqNoExtType'length + FifoPtrType'length + RelLnkTimeoutType'length;
+   constant REL_LNK_WINSZ_C     : RelLnkSeqNoType  := to_unsigned(REL_LNK_WINSZ_G, RelLnkSeqNoType'length);
 
    signal   fifoFull     : std_logic;
    signal   fifoEmpty    : std_logic;
@@ -141,12 +149,10 @@ architecture rtl of RelLnk is
    signal   fifoRdDat    : std_logic_vector(7 downto 0);
    signal   fifoWrUndo   : std_logic;
    signal   fifoRdUndo   : std_logic;
-   signal   fifoWrPtr    : signed(LD_FIFO_DEPTH_G downto 0);
-   signal   fifoRdPtr    : signed(LD_FIFO_DEPTH_G downto 0);
+   signal   fifoWrPtr    : FifoPtrType;
+   signal   fifoRdPtr    : FifoPtrType;
 
    signal   fifoRst      : std_logic;
-
-   constant REX_FIFO_WIDTH_C : natural := RelLnkSeqNoExtType'length + fifoWrPtr'length + RelLnkTimeoutType'length;
 
    signal   rexFifoWrEna : std_logic;
    signal   rexFifoWrUndo: std_logic;
@@ -179,14 +185,15 @@ architecture rtl of RelLnk is
       rxAck             : RelLnkSeqNoExtType;
       rxOob             : std_logic_vector(7 downto 0);
       rxSpc             : RelLnkSeqNoType;
+      rxSpcLst          : RelLnkSeqNoType;
       rexReq            : RelLnkSeqNoExtType;
       rexAck            : RelLnkSeqNoExtType;
       curTime           : RelLnkTimeoutType;
-      sendAck           : signed(ALV_TIMEOUT_C'range);
+      sendAck           : signed(KEEPALV_TIMEOUT_C'range);
       rexCmPtr          : signed(LD_REX_FIFO_DEPTH_C downto 0);
-      rexRdPtr          : signed(LD_FIFO_DEPTH_G downto 0);
-      rexLstPtr         : signed(LD_FIFO_DEPTH_G downto 0);
-      fifoHoldPtr       : signed(LD_FIFO_DEPTH_G downto 0);
+      rexRdPtr          : FifoPtrType;
+      rexLstPtr         : FifoPtrType;
+      fifoHoldPtr       : FifoPtrType;
       rxAbort           : std_logic;
       syn               : std_logic;
       synSent           : std_logic;
@@ -201,15 +208,16 @@ architecture rtl of RelLnk is
       txAck             => to_unsigned(0, RelLnkSeqNoExtType'length),
       txAckDly          => to_unsigned(0, RelLnkSeqNoExtType'length),
       txOob             => (others => '0'),
-      txWin             => to_unsigned(REL_LNK_WINSZ_G, RelLnkSeqNoExtType'length),
+      txWin             => REL_LNK_WINSZ_C,
       rxReq             => to_unsigned(0, RelLnkSeqNoExtType'length),
       rxAck             => to_unsigned(0, RelLnkSeqNoExtType'length),
       rxOob             => (others => '0'),
-      rxSpc             => to_unsigned(REL_LNK_WINSZ_G, RelLnkSeqNoExtType'length),
+      rxSpc             => REL_LNK_WINSZ_C,
+      rxSpcLst          => REL_LNK_WINSZ_C,
       rexReq            => to_unsigned(0, RelLnkSeqNoExtType'length),
       rexAck            => to_unsigned(0, RelLnkSeqNoExtType'length),
       curTime           => (others => '0'),
-      sendAck           => ALV_TIMEOUT_C,
+      sendAck           => KEEPALV_TIMEOUT_C,
       rexCmPtr          => (others => '0'),
       rexRdPtr          => (others => '0'),
       rexLstPtr         => (others => '0'),
@@ -250,7 +258,7 @@ architecture rtl of RelLnk is
 
    function getLstPtr(constant x : std_logic_vector) return signed is
       constant r : natural := RelLnkTimeoutType'length;
-      constant l : natural := r + (LD_FIFO_DEPTH_G + 1) - 1;
+      constant l : natural := r + FifoPtrType'length - 1;
    begin
       -- don't resize right-shifted 'signed' since that would preserve a sign bit
       -- shifted from a field to the left!
@@ -258,7 +266,7 @@ architecture rtl of RelLnk is
    end function getLstPtr;
 
    function getReqNo(constant x : std_logic_vector) return RelLnkSeqNoExtType is
-      constant r : natural := RelLnkTimeoutType'length + LD_FIFO_DEPTH_G + 1;
+      constant r : natural := RelLnkTimeoutType'length + FifoPtrType'length;
       constant l : natural := r + RelLnkSeqNoExtType'length - 1;
    begin
       return RelLnkSeqNoExtType(x(l downto r));
@@ -302,7 +310,7 @@ begin
       rdyOutTx,
       oobInpTx,
       datInpRx, vldInpRx, lstInpRx,
-      rdyOutRx, abtOutRx,
+      rdyOutRx, abtOutRx, spcOutRx,
       fifoFull, fifoWrPtr, fifoEmpty, fifoRdPtr, fifoRdDat,
       rexFifoEmpty, rexFifoRdDat, rexFifoWrPtr,
       rst, synReq
@@ -332,13 +340,19 @@ begin
       lstOutRx      <= lstInpRx;
       abortTx       := '0';
 
+      -- verify and register spcOutRx
+      if ( spcOutRx > REL_LNK_WINSZ_C ) then
+         v.rxSpc       := REL_LNK_WINSZ_C;
+      else
+         v.rxSpc       := spcOutRx;
+      end if;
       v.curTime     := r.curTime + 1;
 
       if ( SYN_MASTER_G and (synReq = '1') ) then
          v.syn      := '1';
       end if;
 
-      if ( ALV_TIMEOUT_C'length > 1 ) then
+      if ( KEEPALV_TIMEOUT_C'length > 1 ) then
          if ( r.sendAck >= 0 ) then
             v.sendAck := r.sendAck - 1;
          end if;
@@ -477,8 +491,8 @@ begin
          when IDLE     =>
             if    ( SYN_MASTER_G and (r.syn = '1') ) then
                -- do nothing while SYN is in progress
-            elsif ( (rexFifoEmpty = '0') and ( (r.txAck - getReqNo(rexFifoRdDat)) < REL_LNK_WINSZ_G ) ) then
-               -- cleanup the retransmission queue; up to REL_LNK_WINSZ_G packets can be in the
+            elsif ( (rexFifoEmpty = '0') and ( (r.txAck - getReqNo(rexFifoRdDat)) < REL_LNK_WINSZ_C ) ) then
+               -- cleanup the retransmission queue; up to REL_LNK_WINSZ_C packets can be in the
                -- retransmission queue with the oldest at the head, the difference (modulo winsize + 1)
                -- runs from 0, 1, (winsize - 1). Any txAck - firstRexReq >= 0 means that some of the
                -- initial rex entries have already been ACKed. Only txAck - firstRexReq < 0 which
@@ -499,7 +513,7 @@ begin
                v.txReq   := r.txReq + 1;
                v.rxAck   := r.rxReq;
                v.txState := TX_HDR;
-            elsif ( r.rxReq /= r.rxAck or (r.sendAck < 0) or (HAVE_OOB_TX_G and (oobInpTx /= r.txOob)) ) then
+            elsif ( r.rxReq /= r.rxAck or (r.sendAck < 0) or (HAVE_OOB_TX_G and (oobInpTx /= r.txOob)) or (r.rxSpc /= r.rxSpcLst ) ) then
                v.rxAck   := r.rxReq;
                v.txState := TX_ACK;
             end if;
@@ -540,8 +554,9 @@ begin
                -- has been sent
                v.curTime := (others => '0');
             end if;
-            v.sendAck := ALV_TIMEOUT_C;
-            vldOutTx  <= '1';
+            v.rxSpcLst := r.rxSpc;
+            v.sendAck  := KEEPALV_TIMEOUT_C;
+            vldOutTx   <= '1';
             if ( not HAVE_OOB_TX_G ) then
                lstOutTx  <= '1';
             end if;
@@ -555,9 +570,10 @@ begin
             end if;
 
          when TX_HDR =>
-            txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_DAT_C, r.rxSpc);
-            v.sendAck := ALV_TIMEOUT_C;
-            vldOutTx  <= '1';
+            txDat      := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_DAT_C, r.rxSpc);
+            v.rxSpcLst := r.rxSpc;
+            v.sendAck  := KEEPALV_TIMEOUT_C;
+            vldOutTx   <= '1';
             if ( rdyOutTx = '1' ) then
                fifoWrEna    <= '1';
                if ( HAVE_OOB_TX_G ) then
@@ -607,10 +623,11 @@ begin
             else
                -- update ACK field; may have changed since
                -- we sent the original
-               v.rxAck   := r.rxReq;
-               txDat     := mkHdr1(r.rexReq, v.rxAck, hdrGetMsgType(fifoRdDat), r.rxSpc);
-               v.sendAck := ALV_TIMEOUT_C;
-               vldOutTx  <= not fifoEmpty; -- empty may temporarily assert
+               v.rxAck    := r.rxReq;
+               txDat      := mkHdr1(r.rexReq, v.rxAck, hdrGetMsgType(fifoRdDat), r.rxSpc);
+               v.rxSpcLst := r.rxSpc;
+               v.sendAck  := KEEPALV_TIMEOUT_C;
+               vldOutTx   <= not fifoEmpty; -- empty may temporarily assert
                if ( (not fifoEmpty and rdyOutTx) = '1' ) then
                   fifoRdEna  <= '1';
                   v.rexRdPtr := r.rexRdPtr + 1;
