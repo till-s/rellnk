@@ -122,7 +122,11 @@ entity RelLnk is
       datInpRx        : in  std_logic_vector(7 downto 0);
       vldInpRx        : in  std_logic;
       lstInpRx        : in  std_logic;
-      rdyInpRx        : out std_logic
+      rdyInpRx        : out std_logic;
+
+      -- statistics (hopefully optimized away when unused)
+      rstStatistics   : in  std_logic := '0';
+      statistics      : out RelLnkStatsType
    );
 end entity RelLnk;
 
@@ -197,6 +201,7 @@ architecture rtl of RelLnk is
       rxAbort           : std_logic;
       syn               : std_logic;
       synSent           : std_logic;
+      stats             : RelLnkStatsType;
    end record RegType;
 
    constant REG_INIT_C : RegType := (
@@ -224,7 +229,8 @@ architecture rtl of RelLnk is
       fifoHoldPtr       => (others => '0'),
       rxAbort           => '0',
       syn               => '0',
-      synSent           => '0'
+      synSent           => '0',
+      stats             => REL_LNK_STATS_INIT_C
    );
 
    -- difference with a guard bit
@@ -313,7 +319,8 @@ begin
       rdyOutRx, abtOutRx, spcOutRx,
       fifoFull, fifoWrPtr, fifoEmpty, fifoRdPtr, fifoRdDat,
       rexFifoEmpty, rexFifoRdDat, rexFifoWrPtr,
-      rst, synReq
+      rst, synReq,
+      rstStatistics
    ) is
       variable v         : RegType;
       variable txDat     : std_logic_vector(7 downto 0);
@@ -379,10 +386,12 @@ begin
                -- REQ processing
                if    ( hdrGetMsgType(datInpRx) = REL_LNK_MSG_ACK_C ) then
                   -- ignore req number of ACKONLY message
+                  v.stats.rxAck := r.stats.rxAck + 1;
                elsif ( hdrGetMsgType(datInpRx) = REL_LNK_MSG_SYN_C ) then
                   -- ignore req and ack numbers of SYN message
-                  v.txAckDly := r.txAckDly;
-                  v.txAck    := r.txAck;
+                  v.txAckDly    := r.txAckDly;
+                  v.txAck       := r.txAck;
+                  v.stats.rxSyn := r.stats.rxSyn + 1;
                   if ( SYN_MASTER_G ) then
                      v.syn      := '0';
                      v.synSent  := '0';
@@ -401,14 +410,17 @@ begin
                      if ( SYN_MASTER_G and ( r.syn = '1' ) ) then
                         -- while waiting for SYN discard but ACK
                         -- packets.
+                        v.stats.rxDrp := r.stats.rxDrp + 1;
                      else
-                        v.rxOobOnly := '0';
+                        v.rxOobOnly   := '0';
+                        -- count rxDat when packet ends in case it is aborted
                      end if;
                   else
                      -- they might not have not seen rxReq; ensure we send an ACK
                      -- NOTE: do not set rxAck back to rxReq - 1; it may be picked
                      --       up by the TX and send out of order! 
                      v.sendAck(v.sendAck'left) := '1';
+                     v.stats.rxDrp             := r.stats.rxDrp + 1;
                   end if;
                end if;
             end if;
@@ -479,6 +491,11 @@ begin
                   v.txAck    := r.txAckDly;
                   v.rxReq    := r.rxReq + 1;
                end if;
+               if ( v.rxAbort = '1' ) then
+                  v.stats.rxAbt := r.stats.rxAbt + 1;
+               else
+                  v.stats.rxDat := r.stats.rxDat + 1;
+               end if;
                v.rxAbort := '0';
                v.rxState := IDLE;
             end if;
@@ -498,24 +515,26 @@ begin
                -- initial rex entries have already been ACKed. Only txAck - firstRexReq < 0 which
                -- means (modulo winsize + 1): txAck - firstRexReq >= REL_LNK_WINSZ indicates that the
                -- entire retransmission is still valid.
-               v.txState    := REX_CLEAN;
-               v.rexAck     := getReqNo(rexFifoRdDat) - 1;
+               v.txState     := REX_CLEAN;
+               v.rexAck      := getReqNo(rexFifoRdDat) - 1;
             elsif ( (rexFifoEmpty = '0' ) and (timeDiff(r.curTime, getTimeout(rexFifoRdDat)) >= 0) and (r.txWin > 0) ) then
                -- retransmissions?
-               v.txState    := REX_HDR;
-               v.rexRdPtr   := r.fifoHoldPtr;
-               v.rexReq     := getReqNo(rexFifoRdDat);
-               v.rexAck     := r.txAck;
-               v.rexLstPtr  := getLstPtr(rexFifoRdDat);
+               v.txState     := REX_HDR;
+               v.rexRdPtr    := r.fifoHoldPtr;
+               v.rexReq      := getReqNo(rexFifoRdDat);
+               v.rexAck      := r.txAck;
+               v.rexLstPtr   := getLstPtr(rexFifoRdDat);
                rexFifoRdEna <= '1';
             elsif ( ((r.txReq - r.txAck) < r.txWin) and (vldInpTx = '1') ) then
                -- step sequence number
-               v.txReq   := r.txReq + 1;
-               v.rxAck   := r.rxReq;
-               v.txState := TX_HDR;
+               v.txReq       := r.txReq + 1;
+               v.rxAck       := r.rxReq;
+               v.txState     := TX_HDR;
+               v.stats.txDat := r.stats.txDat + 1;
             elsif ( r.rxReq /= r.rxAck or (r.sendAck < 0) or (HAVE_OOB_TX_G and (oobInpTx /= r.txOob)) or (r.rxSpc /= r.rxSpcLst ) ) then
-               v.rxAck   := r.rxReq;
-               v.txState := TX_ACK;
+               v.rxAck       := r.rxReq;
+               v.txState     := TX_ACK;
+               v.stats.txAck := r.stats.txAck + 1;
             end if;
 
 
@@ -617,6 +636,7 @@ begin
             if ( rexExpired(r, r.rexReq) or ((r.rexReq - r.rexAck) > r.txWin) ) then
                -- already ACKED - or TX win exhausted; abort. Once Idle the queue will be cleaned and restarted.
                v.txState     := REX_ABORT;
+               v.stats.txAbt := r.stats.txAbt + 1;
                -- must restore rexFifo entry - this will be cleaned, so just use the current time!
                rexFifoWrDat <= std_logic_vector(r.rexReq) & std_logic_vector(r.rexLstPtr) & std_logic_vector(r.curTime);
                rexFifoWrEna <= '1';
@@ -629,8 +649,8 @@ begin
                v.sendAck  := KEEPALV_TIMEOUT_C;
                vldOutTx   <= not fifoEmpty; -- empty may temporarily assert
                if ( (not fifoEmpty and rdyOutTx) = '1' ) then
-                  fifoRdEna  <= '1';
-                  v.rexRdPtr := r.rexRdPtr + 1;
+                  fifoRdEna     <= '1';
+                  v.rexRdPtr    := r.rexRdPtr + 1;
                   if ( HAVE_OOB_TX_G ) then
                      v.txState  := REX_OOB;
                   else
@@ -660,11 +680,18 @@ begin
                      abortTx := '1';
                   end if;
 
+                  -- count when packet is transmitted (otherwise it may have counted towards a
+                  -- frame that was eventually aborted).
+                  v.stats.txRex := r.stats.txRex + 1;
+
                   -- successfully transmitted; store new timeout in REX fifo but don't commit in case
                   -- the retransmisions are aborted
                   rexFifoWrDat <= std_logic_vector(r.rexReq) & std_logic_vector(r.rexLstPtr) & std_logic_vector(r.curTime + REX_TIMEOUT_G);
                   rexFifoWrEna <= '1';
                   if ( ( abortTx = '1' ) or (r.rxState = RX_SYN) ) then
+                     v.stats.txRex := r.stats.txRex + 1;
+                     -- reset txDat counter (undo increment above)
+                     v.stats.txRex := r.stats.txRex;
                      -- abort; also if the RX has received a SYN don't keep retransmitting
 --                   report "REX ABORT";
                      v.txState     := REX_ABORT;
@@ -742,14 +769,21 @@ begin
                -- don't interrupt ongoing transmission
             when IDLE | REX_CLEAN | REX_RST_RPTR | REX_ABORT | COMMIT =>
                -- reset hard
-               v         := REG_INIT_C;
-               fifoRst   <= '1';
-               v.txState := TX_SYN;
+               v             := REG_INIT_C;
+               -- retain statistics
+               v.stats       := r.stats;
+               fifoRst       <= '1';
+               v.txState     := TX_SYN;
+               v.stats.txSyn := r.stats.txSyn + 1;
                if ( SYN_MASTER_G ) then
                   v.syn     := '1';
                   v.synSent := '1';
                end if;
          end case;
+      end if;
+
+      if ( rstStatistics = '1' ) then
+         v.stats := REL_LNK_STATS_INIT_C;
       end if;
 
       fifoWrDat    <= txDat;
@@ -758,6 +792,7 @@ begin
       oobOutRx     <= r.rxOob;
       synAck       <= r.syn;
       abtOutTx     <= abortTx;
+      statistics   <= r.stats;
 
       rin          <=  v;
    end process P_COMB;

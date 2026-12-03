@@ -44,6 +44,8 @@ package RelLnkPkg is
 
    subtype RelLnkTimeoutType   is unsigned(15 downto 0);
 
+   subtype RelLnkStatCountType is unsigned(15 downto 0);
+
    constant REL_LNK_MSG_DAT_C : RelLnkMsgType := to_unsigned(0, RelLnkMsgType'length);
    constant REL_LNK_MSG_ACK_C : RelLnkMsgType := to_unsigned(1, RelLnkMsgType'length);
    constant REL_LNK_MSG_SYN_C : RelLnkMsgType := to_unsigned(2, RelLnkMsgType'length);
@@ -76,6 +78,42 @@ package RelLnkPkg is
 
    function hdrGetMsgType(constant x : std_logic_vector(7 downto 0))
    return RelLnkMsgType;
+
+   type RelLnkStatsType is record
+      -- data messages sent
+      txDat         : RelLnkStatCountType;
+      -- retransmitted data messages sent
+      txRex         : RelLnkStatCountType;
+      -- aborted retransmissions
+      txAbt         : RelLnkStatCountType;
+      -- ACKONLY messages sent
+      txAck         : RelLnkStatCountType;
+      -- SYN messages sent
+      txSyn         : RelLnkStatCountType;
+      -- data messages received
+      rxDat         : RelLnkStatCountType;
+      -- data messages dropped by RX
+      rxDrp         : RelLnkStatCountType;
+      -- data messages dropped (aborted by consumer)
+      rxAbt         : RelLnkStatCountType;
+      -- ACKONLY messages received
+      rxAck         : RelLnkStatCountType;
+      -- SYN messages received
+      rxSyn         : RelLnkStatCountType;
+   end record RelLnkStatsType;
+
+   constant REL_LNK_STATS_INIT_C : RelLnkStatsType := (
+      txDat         => (others => '0'),
+      txRex         => (others => '0'),
+      txAbt         => (others => '0'),
+      txAck         => (others => '0'),
+      txSyn         => (others => '0'),
+      rxDat         => (others => '0'),
+      rxDrp         => (others => '0'),
+      rxAbt         => (others => '0'),
+      rxAck         => (others => '0'),
+      rxSyn         => (others => '0')
+   );
 
 end package RelLnkPkg;
 
