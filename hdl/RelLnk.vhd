@@ -423,7 +423,11 @@ begin
             if ( vldInpRx = '1' ) then
                v.rxOob := datInpRx;
                if ( lstInpRx = '1' ) then
-                  v.rxState := IDLE;
+                  if ( SYN_MASTER_G or (r.syn = '0') ) then
+                     v.rxState := IDLE;
+                  else
+                     v.rxState := RX_SYN;
+                  end if;
                else
                   if ( r.rxOobOnly = '1' ) then
                      v.rxState := DROP;
