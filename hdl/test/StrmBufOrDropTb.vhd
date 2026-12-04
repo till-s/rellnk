@@ -97,12 +97,12 @@ begin
    begin
       if ( rising_edge( clk ) ) then
          if ( (iVld and iRdy) = '1' ) then
-	    iLstLst <= iLst;
-	    if ( iLstLst = '1' ) then
-	       -- capture drop state at start of next frame
-	       frmDrop(drpiIdx) <= dropped;
-	       drpiIdx          <= drpiIdx + 1;
-	    end if;
+            iLstLst <= iLst;
+            if ( iLstLst = '1' ) then
+               -- capture drop state at start of next frame
+               frmDrop(drpiIdx) <= dropped;
+               drpiIdx          <= drpiIdx + 1;
+            end if;
             iIdx <= iIdx + 1;
             if ( iIdx = FEED_C'high ) then
                iIdx <= 0;
@@ -145,7 +145,7 @@ begin
          k := drpoIdx; 
          i := oIdx;
          d := nDrop;
-	 while ( frmDrop(k) = '1' ) loop
+         while ( frmDrop(k) = '1' ) loop
             while ( FEED_C(i)(8) = '0' ) loop
                i := nxt(i);
                d := d + 1;
@@ -156,9 +156,9 @@ begin
          end loop;
          drpoIdx <= k;
          if ( (oRdy and oVld) = '1' ) then
-	    if ( oLst = '1' ) then
-	       drpoIdx <= k + 1;
-	    end if;
+            if ( oLst = '1' ) then
+               drpoIdx <= k + 1;
+            end if;
             assert (oLst & oDat) = FEED_C(i) report "data mismatch @ " & integer'image(i) severity failure;
             nOk   <= nOk + 1;
             i     := i + 1;
@@ -189,7 +189,12 @@ begin
       while (oPhas < OWAI_C'high) loop
          tic;
       end loop;
-      assert nOk + nDrop = 16 report "Missing test (OK: " & integer'image(nOk) & "DROPS: " & integer'image(nDrop) & ")" severity failure;
+      assert nOk = FEED_C'length * (OWAI_C'length - 1)
+         report "Missing test (OK: " & integer'image(nOk) &")"
+         severity failure;
+      assert nDrop > 0
+         report "DROPS: " & integer'image(nDrop) & ")"
+         severity failure;
       report "Test PASSED";
       don <= true;
       wait;
@@ -211,7 +216,7 @@ begin
          lstInp     => iLst,
          rdyInp     => iRdy,
 
-	 dropped    => dropped,
+         dropped    => dropped,
 
          datOut     => oDat,
          vldOut     => oVld,
