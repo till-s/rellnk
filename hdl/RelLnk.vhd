@@ -72,9 +72,9 @@ entity RelLnk is
       -- 'reliable' interface
 
       -- accept data for transmission
-      datInpTx        : in  std_logic_vector(7 downto 0);
-      vldInpTx        : in  std_logic;
-      lstInpTx        : in  std_logic;
+      datInpTx        : in  std_logic_vector(7 downto 0) := (others => '0');
+      vldInpTx        : in  std_logic                    := '0';
+      lstInpTx        : in  std_logic                    := '0';
       rdyInpTx        : out std_logic;
 
       oobInpTx        : in  std_logic_vector(7 downto 0) := (others => '0');
@@ -83,7 +83,7 @@ entity RelLnk is
       datOutRx        : out std_logic_vector(7 downto 0);
       vldOutRx        : out std_logic;
       lstOutRx        : out std_logic;
-      rdyOutRx        : in  std_logic;
+      rdyOutRx        : in  std_logic                    := '1';
       -- abort current RX. Packet not ACKed to peer and
       -- the rest of the current packet is dropped
       -- Note that this feature is disabled if
