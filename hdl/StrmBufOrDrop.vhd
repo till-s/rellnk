@@ -61,6 +61,7 @@ entity StrmBufOrDrop is
 
       -- asserted while a frame is being dropped
       dropped         : out std_logic;
+      overflow        : out std_logic;
 
       datOut          : out std_logic_vector(7 downto 0);
       vldOut          : out std_logic;
@@ -248,5 +249,6 @@ begin
    vldOut    <= not fifoEmpty;
    occupied  <= r.occupied;
    frameCnt  <= r.frameCnt;
+   overflow  <= fifoFull;
 
 end architecture rtl;
