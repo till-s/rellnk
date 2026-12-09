@@ -47,7 +47,8 @@ use     ieee.numeric_std.all;
 
 entity StrmBufOrDrop is
    generic (
-      LD_FIFO_DEPTH_G : natural
+      LD_FIFO_DEPTH_G : natural;
+      LD_FRAME_CNT_G  : natural := 0
    );
    port (
       clk             : in  std_logic;
@@ -64,7 +65,10 @@ entity StrmBufOrDrop is
       datOut          : out std_logic_vector(7 downto 0);
       vldOut          : out std_logic;
       lstOut          : out std_logic;
-      rdyOut          : in  std_logic
+      rdyOut          : in  std_logic;
+
+      occupied        : out unsigned(LD_FIFO_DEPTH_G downto 0);
+      frameCnt        : out unsigned(LD_FRAME_CNT_G - 1 downto 0)
    );
 end entity StrmBufOrDrop;
 
@@ -75,34 +79,40 @@ architecture rtl of StrmBufOrDrop is
    type   RegType           is record
       state                 : StateType;
       occupied              : unsigned(LD_FIFO_DEPTH_G downto 0);
+      frameCnt              : unsigned(LD_FRAME_CNT_G - 1 downto 0);
       lstSeen               : std_logic;
    end record RegType;
 
    constant REG_INIT_C : RegType := (
       state                 => IDLE,
       occupied              => (others => '0'),
-      lstSeen               => '0'
+      lstSeen               => '0',
+      frameCnt              => (others => '0')
    );
 
    signal fifoRdEna         : std_logic := '0';
    signal fifoWrEna         : std_logic := '0';
    signal fifoEmpty         : std_logic;
+   signal fifoFull          : std_logic;
 
    signal r                 : RegType   := REG_INIT_C;
    signal rin               : RegType;
 
 begin
 
-   P_COMB : process ( r, vldInp, lstInp, rdyOut, fifoEmpty ) is
-      variable v   : RegType;
-      variable wen : std_logic;
-      variable ren : std_logic;
-      variable lst : std_logic;
+   P_COMB : process ( r, vldInp, lstInp, rdyOut, fifoEmpty, fifoFull ) is
+      variable v         : RegType;
+      variable wen       : std_logic;
+      variable ren       : std_logic;
+      variable lst       : std_logic;
+      variable frmInp    : std_logic;
+      variable frmOut    : std_logic;
+      variable rdyInpLoc : std_logic;
    begin
       v         := r;
       wen       := '0';
       ren       := (not fifoEmpty and rdyOut);
-      rdyInp    <= '0';
+      rdyInpLoc := '0';
       lst       := '0';
       dropped   <= '0';
 
@@ -122,7 +132,7 @@ begin
             v.state := IDLE;
 
          when IDLE =>
-            rdyInp <= '1';
+            rdyInpLoc := '1';
             if ( vldInp = '1' ) then
                if ( ( not r.lstSeen or (lst and rdyOut) ) = '1' ) then
                   wen       := '1';
@@ -141,18 +151,18 @@ begin
             end if;
 
          when DROP =>
-            rdyInp  <= '1';
-            dropped <= '1';
+            rdyInpLoc := '1';
+            dropped   <= '1';
             if ( (vldInp and lstInp) = '1' ) then
                v.state := WAI;
             end if;
 
          when FWD  =>
-            rdyInp <= '1';
+            rdyInpLoc := '1';
             -- if fifo overflows then this is a usage error;
             -- upstream CRC checker should be configured to
             -- prevent this;  will just not continue
-            -- to 
+            -- to write
             if ( vldInp = '1' ) then
                wen       := '1';
                v.lstSeen := lstInp;
@@ -170,9 +180,21 @@ begin
          end if;
       end if;
 
+      frmInp   := (lstInp and wen and not fifoFull);
+      frmOut   := (lst    and not fifoEmpty and rdyOut);
+      if ( frmInp /= frmOut ) then
+         if ( frmInp = '1' ) then
+            v.frameCnt := r.frameCnt + 1;
+	 else
+            v.frameCnt := r.frameCnt - 1;
+         end if;
+      end if;
+
+
       fifoWrEna <= wen;
       fifoRdEna <= ren;
       lstOut    <= lst;
+      rdyInp    <= rdyInpLoc;
 
       rin       <= v;
    end process P_COMB;
@@ -204,7 +226,7 @@ begin
          -- reset write pointer to commit; if wrUndo is asserted concurrently
          -- with 'wrEna' then the written item is discarded.
          wrUndo          => open,
-         full            => open,
+         full            => fifoFull,
          wrPtr           => open,
          -- 'commit' pointer read possible up to here
          cmPtr           => open,
@@ -224,5 +246,7 @@ begin
 
    fifoRdEna <= (not fifoEmpty and rdyOut);
    vldOut    <= not fifoEmpty;
+   occupied  <= r.occupied;
+   frameCnt  <= r.frameCnt;
 
 end architecture rtl;
