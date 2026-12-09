@@ -32,6 +32,7 @@ use     std.textio.all;
 
 use     work.CrcPkg.all;
 use     work.RelLnkPkg.all;
+use     work.PktUtilTestPkg.all;
 
 entity RelLnkFlowCtrlTb is
 end entity RelLnkFlowCtrlTb;
@@ -41,21 +42,6 @@ architecture rtl of RelLnkFlowCtrlTb is
    constant LD_FIFO_DEPTH_C  : natural   := 4;
    constant WINSZ_C          : RelLnkSeqNoType := to_unsigned(3, RelLnkSeqNoType'length);
    constant REX_TIMEOUT_C    : RelLnkTimeoutType := to_unsigned(50, RelLnkTimeoutType'length);
-
-   signal clk                : std_logic := '0';
-   signal rst                : std_logic := '0';
-
-   type EPType is record
-      dat                    : std_logic_vector(7 downto 0);
-      vld                    : std_logic;
-      lst                    : std_logic;
-   end record EPType;
-
-   constant EP_INIT_C : EPType := (
-      dat                    => (others => '0'),
-      vld                    => '0',
-      lst                    => '0'
-   );
 
    signal statsA, statsB     : RelLnkStatsType;
 
@@ -80,13 +66,7 @@ architecture rtl of RelLnkFlowCtrlTb is
    signal numDropped         : integer   := 0;
    signal numA2BFrames       : integer   := 0;
 
-   signal phas               : integer   := 0;
-
    signal bufFrameCnt        : unsigned(1 downto 0);
-
-   type Slv8Array  is array (natural range <>) of std_logic_vector(7 downto 0);
-
-   signal don                : boolean   := false;
 
    constant P1 : Slv8Array := (
       x"00",
@@ -116,107 +96,11 @@ architecture rtl of RelLnkFlowCtrlTb is
       return l.all;
    end function to_str;
 
-   procedure tic is
-   begin
-      wait until rising_edge(clk);
-   end procedure tic;
-
-   procedure send(signal e : out EPType; signal r : in std_logic; constant m : Slv8Array) is
-      variable i : natural;
-   begin
-      i := m'low;
-      while ( i <= m'high ) loop
-         e.dat <= m(i);
-	 e.vld <= '1';
-	 e.lst <= '0';
-	 if ( i = m'high ) then
-	    e.lst <= '1';
-	 end if;
-	 tic;
-	 while ( r = '0' ) loop
-	   tic;
-	 end loop;
-	 i := i + 1;
-      end loop;
-      e.vld <= '0';
-      tic;
-   end procedure send;
-
-   function toSlv8Array(constant i : in integer) return Slv8Array is
-      variable v : Slv8Array(0 to 3);
-      variable x : unsigned(31 downto 0);
-   begin
-      x := to_unsigned(i, x'length);
-      for j in v'range loop
-         v(j) := std_logic_vector(x(7 downto 0));
-         x    := shift_right(x, 8);
-      end loop;
-      return v;
-   end function toSlv8Array;
-
-   procedure send(signal e : out EPType; signal r : in std_logic; constant i : integer) is
-   begin
-      send(e, r, toSlv8Array(i));
-   end procedure send;
-
-   procedure check(signal e : in EPType; signal r : out std_logic; constant m : Slv8Array) is
-      variable i : natural;
-   begin
-      i := m'low;
-      r <= '1';
-      while ( i <= m'high ) loop
-         tic;
-	 while ( e.vld = '0' ) loop
-	   tic;
-	 end loop;
-         assert e.dat = m(i)                 severity failure;
-         assert (e.lst = '1') = (i = m'high) severity failure;
-	 i := i + 1;
-      end loop;
-      r <= '0';
-      tic;
-   end procedure check;
-
-   procedure check(signal e : in EPType; signal r : out std_logic; constant i : integer) is
-      variable v : Slv8Array(0 to 3);
-   begin
-      check(e, r, toSlv8Array(i));
-   end procedure check;
-
-   procedure drop(signal e : in EPType; signal a : out std_logic) is
-   begin
-      a <= '1';
-      tic;
-      while ( (e.vld and e.lst) = '0' ) loop
-         tic;
-      end loop;
-      a <= '0';
-      tic;
-   end procedure drop;
-
-   procedure waitphas(constant p : integer) is
-   begin
-      while ( phas /= p ) loop
-         tic;
-      end loop;
-   end procedure waitphas;
-
-   procedure delay(constant p : integer) is
-   begin
-      for i in 1 to p loop
-         tic;
-      end loop;
-   end procedure delay;
-
 begin
 
    P_CLK : process is
    begin
-      wait for 1 us;
-      clk <= not clk;
-      if ( don ) then
-         wait;
-      end if;
+      clockGenerator(clk);
    end process P_CLK;
 
    P_FEED : process is
@@ -381,5 +265,3 @@ begin
 
 
 end architecture rtl;
-
-

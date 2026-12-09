@@ -27,6 +27,8 @@
 library ieee;
 use     ieee.std_logic_1164.all;
 
+use     work.PktUtilTestPkg.all;
+
 entity StrmBufOrDropTb is
 end entity StrmBufOrDropTb;
 
@@ -50,8 +52,6 @@ architecture sim of StrmBufOrDropTb is
       "1" & x"13"
    );
 
-   signal clk     : std_logic := '0';
-   signal don     : boolean   := false;
    signal oVld    : std_logic;
    signal iVld    : std_logic := '0';
    signal oRdy    : std_logic := '0';
@@ -76,20 +76,11 @@ architecture sim of StrmBufOrDropTb is
    signal drpiIdx : integer   := 0;
    signal drpoIdx : integer   := 0;
 
-   procedure tic is
-   begin
-      wait until rising_edge(clk);
-   end procedure tic;
-
 begin
 
    P_CLK : process is
    begin
-      wait for 10 us;
-      clk <= not clk;
-      if don then
-         wait;
-      end if;
+      clockGenerator(clk);
    end process P_CLK;
 
    P_FEED : process ( clk ) is

@@ -40,7 +40,7 @@ use     ieee.numeric_std.all;
 -- This implementation (targeting COBS and RelLnk) uses the 2nd strategy
 -- because this block is what exerts back pressure on the reliable link:
 -- dropping received frames when they cannot be accepted delays the
--- peer (by forcing it to retransmit).
+-- peer (by forcing it to retransmit or applying backpressure).
 -- Also note that a COBS decode upstream of this block cannot produce
 -- back-to-back frames; there is 1 idle cycle after 'lst' is asserted
 -- (EOFTag pipeline needs to be refilled).
