@@ -27,6 +27,7 @@
 library ieee;
 use     ieee.std_logic_1164.all;
 use     ieee.numeric_std.all;
+use     ieee.math_real.all;
 
 use     work.RndPkg.all;
 use     work.RelLnkPkg.all;
@@ -37,6 +38,7 @@ entity RelLnkRndTb is
       LD_PLD_SIZE_G    : natural := 3;
       DROP_ENA_G       : natural := 1;
       FIXED_STALL_G    : integer := -10;
+      N_PKTS_G         : natural := 20000;
       FLOW_CTL_G       : integer := 0
    );
 end entity RelLnkRndTb;
@@ -59,14 +61,14 @@ architecture rtl of RelLnkRndTb is
    constant FIXED_STALL_C    : integer   := FIXED_STALL_G;
    constant FIXED_STALL_B2A_C: integer   := 8*FIXED_STALL_C;
    constant TIMEOUT_C        : natural   := 2**LD_PLD_SIZE_C * 5 * ite(FIXED_STALL_C > 0, FIXED_STALL_C, 1);
-   constant ALV_TIMEOUT_C    : unsigned  := to_unsigned(20, 6);
+   constant ALV_TIMEOUT_C    : unsigned  := to_unsigned(TIMEOUT_C/2, integer(ceil(log2(real(TIMEOUT_C)))) + 1);
    constant WINSZ_C          : positive  := 3;
    constant LD_PAUSE_C       : natural   := 16;
 
    constant PKT_SEED_1_C     : positive  := 237;
    constant PKT_SEED_2_C     : positive  := 7239;
 
-   constant N_PKTS_C         : positive  := 20000;
+   constant N_PKTS_C         : positive  := N_PKTS_G;
 
    constant LD_DROP_C        : positive  := 4;
    constant DROP_ENA_C       : std_logic := toSl(DROP_ENA_G /= 0);
@@ -173,7 +175,7 @@ begin
          if ( got = N_PKTS_C ) then
 	    report "PING/Sending Station Statistics:";
 	    reportStats(statsPing);
-	    report "PONG/Receiing Station Statistics:";
+	    report "PONG/Receiving Station Statistics:";
 	    reportStats(statsPong);
             report "TEST PASSED";
             don <= true;
@@ -260,67 +262,44 @@ begin
    end generate G_NO_FLOW_CTL;
 
    G_FLOW_CTL : if ( FLOW_CTL_G /= 0 ) generate
-      signal fifoWrEna      : std_logic;
-      signal fifoRdEna      : std_logic;
-      signal fifoFull       : std_logic;
-      signal fifoEmpty      : std_logic;
-      signal fifoDatOut     : std_logic_vector(8 downto 0);
-      signal fifoDatInp     : std_logic_vector(8 downto 0);
-      signal fifoFrames     : integer := 0;
+      signal overflow    : std_logic;
+      signal frameCnt    : RelLnkSeqNoType;
    begin
 
+      P_SPC : process ( frameCnt ) is
+      begin
+         spcOutRx(chnl) <= to_unsigned(WINSZ_C, spcOutRx(0)'length);
+      end process P_SPC;
+
       P_CHECK : process ( clk ) is
-         variable v : integer;
       begin
          if ( rising_edge( clk ) ) then
-            v := fifoFrames;
-            if ( (fifoWrEna and fifoDatInp(8)) = '1' ) then
-               v := v + 1;
-            end if;
-            if ( (fifoRdEna and fifoDatOut(8)) = '1' ) then
-               v := v - 1;
-            end if;
-            fifoFrames <= v;
-            if ( fifoFull = '1' ) then
-               report "FULL with " & integer'image(v) & " frames";
-            end if;
-            assert ( fifoFull = '0' ) severity failure;
+            assert ( overflow = '0' ) severity failure;
          end if;
       end process P_CHECK;
 
-      rdydrop2fifo <= not fifoFull;
-      fifoWrEna    <= rdyDrop2fifo and epdrop2fifo.vld;
-      fifoDatInp   <= epdrop2fifo.lst & epdrop2fifo.dat;
-
-      U_FIFO : entity work.PktUtilFifo
+      U_BUF : entity work.StrmBufOrDrop
          generic map (
-            LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C,
-            WR_UNDO_G       => false,
-            RD_UNDO_G       => false,
-            DATA_WIDTH_G    => 9
+            LD_FIFO_DEPTH_G => LD_PLD_SIZE_C + 1,
+            LD_FRAME_CNT_G  => frameCnt'length
          )
          port map (
             clk             => clk,
             rst             => rst,
 
-            datInp          => fifoDatInp,
-            wrEna           => fifoWrEna,
-            full            => fifoFull,
-            datOut          => fifoDatOut,
-            rdEna           => fifoRdEna,
-            empty           => fifoEmpty
+            datInp          => epdrop2fifo.dat,
+            vldInp          => epdrop2fifo.vld,
+            lstInp          => epdrop2fifo.lst,
+            rdyInp          => rdydrop2fifo,
+
+            datOut          => epfifo2pause.dat,
+            vldOut          => epfifo2pause.vld,
+            lstOut          => epfifo2pause.lst,
+            rdyOut          => rdyfifo2pause,
+            overflow        => overflow,
+            frameCnt        => frameCnt
          );
-
-         spcOutRx(chnl)   <= to_unsigned(0, spcOutRx(0)'length) when fifoFrames > 2 else to_unsigned(WINSZ_C, spcOutRx(0)'length) - fifoFrames;
-
-         epfifo2pause.lst <= fifoDatOut(8);
-         epfifo2pause.dat <= fifoDatOut(7 downto 0);
-
-         epfifo2pause.vld <= not fifoEmpty;
-         fifoRdEna        <= epfifo2pause.vld and rdyfifo2pause;
-
    end generate G_FLOW_CTL;
-
 
    U_PAUSE : entity work.StrmPauseRnd
       generic map (
@@ -379,6 +358,70 @@ begin
 
      	 statistics      => statsPong
    );
+
+--   G_FLOW_CTL : if ( FLOW_CTL_G /= 0 ) generate
+--      signal fifoWrEna      : std_logic;
+--      signal fifoRdEna      : std_logic;
+--      signal fifoFull       : std_logic;
+--      signal fifoEmpty      : std_logic;
+--      signal fifoDatOut     : std_logic_vector(8 downto 0);
+--      signal fifoDatInp     : std_logic_vector(8 downto 0);
+--      signal fifoFrames     : integer := 0;
+--   begin
+--
+--      P_CHECK : process ( clk ) is
+--         variable v : integer;
+--      begin
+--         if ( rising_edge( clk ) ) then
+--            v := fifoFrames;
+--            if ( (fifoWrEna and fifoDatInp(8)) = '1' ) then
+--               v := v + 1;
+--            end if;
+--            if ( (fifoRdEna and fifoDatOut(8)) = '1' ) then
+--               v := v - 1;
+--            end if;
+--            fifoFrames <= v;
+--            if ( fifoFull = '1' ) then
+--               report "FULL with " & integer'image(v) & " frames";
+--            end if;
+--            assert ( fifoFull = '0' ) severity failure;
+--         end if;
+--      end process P_CHECK;
+--
+--      rdydrop2fifo <= not fifoFull;
+--      fifoWrEna    <= rdyDrop2fifo and epdrop2fifo.vld;
+--      fifoDatInp   <= epdrop2fifo.lst & epdrop2fifo.dat;
+--
+--      U_FIFO : entity work.PktUtilFifo
+--         generic map (
+--            LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C,
+--            WR_UNDO_G       => false,
+--            RD_UNDO_G       => false,
+--            DATA_WIDTH_G    => 9
+--         )
+--         port map (
+--            clk             => clk,
+--            rst             => rst,
+--
+--            datInp          => fifoDatInp,
+--            wrEna           => fifoWrEna,
+--            full            => fifoFull,
+--            datOut          => fifoDatOut,
+--            rdEna           => fifoRdEna,
+--            empty           => fifoEmpty
+--         );
+--
+--         spcOutRx(chnl)   <= to_unsigned(0, spcOutRx(0)'length) when fifoFrames > 2 else to_unsigned(WINSZ_C, spcOutRx(0)'length) - fifoFrames;
+--
+--         epfifo2pause.lst <= fifoDatOut(8);
+--         epfifo2pause.dat <= fifoDatOut(7 downto 0);
+--
+--         epfifo2pause.vld <= not fifoEmpty;
+--         fifoRdEna        <= epfifo2pause.vld and rdyfifo2pause;
+--
+--   end generate G_FLOW_CTL;
+
+
 
    U_PAUSE_INP : entity work.StrmPauseRnd
       generic map (

@@ -75,7 +75,7 @@ StrmBufOrDropTb.o: StrmBufOrDrop.o PktUtilTestPkg.o
 RelLnkFlowCtrlTb.o: RelLnk.o StrmBufOrDrop.o PktUtilTestPkg.o
 
 RelLnkTb.o: RelLnkPkg.o RelLnk.o PktUtilFifo.o PktUtilTestPkg.o
-RelLnkRndTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o PktUtilTestPkg.o
+RelLnkRndTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o PktUtilTestPkg.o PktUtilFifo.o StrmBufOrDrop.o
 RelLnkSynTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o
 
 .PHONY: clean test all
