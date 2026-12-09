@@ -569,6 +569,7 @@ begin
             -- no problem in REX_CLEAN state (listens to *rex*FifoEmpty)
 
          when TX_ACK | TX_SYN =>
+            vldOutTx   <= '1';
             -- pure ACK messages are not retransmitted
             if ( r.txState = TX_ACK ) then
                txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_ACK_C, r.rxSpc);
@@ -578,9 +579,11 @@ begin
                -- has been sent
                v.curTime := (others => '0');
             end if;
+	    -- rxSpc must not change after we set vldOutTx (while waiting
+	    -- for rdyOutTx).
+	    v.rxSpc    := r.rxSpc;
             v.rxSpcLst := r.rxSpc;
             v.sendAck  := KEEPALV_TIMEOUT_C;
-            vldOutTx   <= '1';
             if ( not HAVE_OOB_TX_G ) then
                lstOutTx  <= '1';
             end if;
@@ -595,6 +598,9 @@ begin
 
          when TX_HDR =>
             txDat      := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_DAT_C, r.rxSpc);
+	    -- rxSpc must not change after we set vldOutTx (while waiting
+	    -- for rdyOutTx).
+	    v.rxSpc    := r.rxSpc;
             v.rxSpcLst := r.rxSpc;
             v.sendAck  := KEEPALV_TIMEOUT_C;
             vldOutTx   <= '1';
@@ -650,6 +656,9 @@ begin
                -- we sent the original
                v.rxAck    := r.rxReq;
                txDat      := mkHdr1(r.rexReq, v.rxAck, hdrGetMsgType(fifoRdDat), r.rxSpc);
+	       -- rxSpc must not change after we set vldOutTx (while waiting
+               -- for rdyOutTx).
+	       v.rxSpc    := r.rxSpc;
                v.rxSpcLst := r.rxSpc;
                v.sendAck  := KEEPALV_TIMEOUT_C;
                vldOutTx   <= not fifoEmpty; -- empty may temporarily assert
