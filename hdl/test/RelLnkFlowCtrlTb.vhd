@@ -39,7 +39,9 @@ end entity RelLnkFlowCtrlTb;
 
 architecture rtl of RelLnkFlowCtrlTb is
 
-   signal stats              : RelLnkStatsType;
+   constant LD_FIFO_DEPTH_C  : natural   := 4;
+
+   signal statsA, statsB     : RelLnkStatsType;
 
    signal epInp              : EPType    := EP_INIT_C;
    signal rdyInp             : std_logic := '0';
@@ -48,13 +50,18 @@ architecture rtl of RelLnkFlowCtrlTb is
    signal rdyOut             : std_logic := '0';
    signal abtOut             : std_logic := '0';
 
-   signal datLpbk            : std_logic_vector(7 downto 0);
-   signal vldLpbkIn          : std_logic;
-   signal vldLpbkOu          : std_logic;
-   signal rdyLpbkIn          : std_logic;
-   signal rdyLpbkOu          : std_logic;
-   signal lstLpbk            : std_logic;
-   signal dropRequest        : std_logic := '0';
+   signal epA2C              : EPType    := EP_INIT_C;
+   signal rdyA2C             : std_logic := '0';
+   signal epC2B              : EPType    := EP_INIT_C;
+   signal rdyC2B             : std_logic := '0';
+   signal epB2A              : EPType    := EP_INIT_C;
+   signal rdyB2A             : std_logic := '0';
+
+   signal dropped            : std_logic;
+   signal droppedLst         : std_logic := '0';
+   signal numDropped         : integer   := 0;
+
+   signal phas               : integer   := 0;
 
    constant P1 : Slv8Array := (
       x"00",
@@ -62,12 +69,39 @@ architecture rtl of RelLnkFlowCtrlTb is
       x"02"
    );
 
+   constant P2 : Slv8Array := (
+      x"03",
+      x"04",
+      x"05",
+      x"06"
+   );
+
+   signal PV : Slv8Array(0 to 3) := (
+      x"00",
+      x"00",
+      x"00",
+      x"00"
+   );
+
+
    function to_str(constant slv : std_logic_vector) return string is
       variable l : line;
    begin
       hwrite(l, slv);
       return l.all;
    end function to_str;
+
+   procedure send(signal e : out EPType; signal r : in std_logic; constant i : integer) is
+      variable v : Slv8Array(0 to 3);
+      variable x : unsigned(31 downto 0);
+   begin
+      x := to_unsigned(i, x'length);
+      for j in v'range loop
+         v(i) := std_logic_vector(x(7 downto 0));
+         x    := shift_right(x, 8);
+      end loop;
+      send(e, r, v);
+   end procedure send;
 
 begin
 
@@ -79,6 +113,10 @@ begin
    P_FEED : process is
    begin
       send(epInp, rdyInp, P1);
+      while ( phas = 0 ) loop
+         tic;
+      end loop;
+      send(epInp, rdyInp, P2);
       wait;
    end process P_FEED;
 
@@ -86,54 +124,33 @@ begin
    begin
       drop(epOut, abtOut);
       check(epOut, rdyOut, P1);
-      assert (stats.txDat = 1) severity failure;
-      assert (stats.txRex = 1) severity failure;
-      assert (stats.rxDat = 1) severity failure;
-      assert (stats.rxAbt = 1) severity failure;
+      assert (statsA.txDat = 1) severity failure;
+      assert (statsA.txRex = 1) severity failure;
+      assert (statsB.rxDat = 1) severity failure;
+      assert (statsB.rxAbt = 1) severity failure;
+      phas <= phas + 1;
+      while ( numDropped = 0 ) loop
+         tic;
+      end loop;
+      check(epOut, rdyOut, P2);
       don <= true;
       report "Test PASSED";
       wait;
    end process P_CHECK;
 
-   B_DROP : block is
-      signal pktActive    : std_logic := '0';
-      signal pktActiveReg : std_logic := '0';
-      signal dropSwitch   : std_logic := '0';
+   P_SEQ : process ( clk ) is
    begin
-
-   P_DROP : process (clk, vldLpbkIn, rdyLpbkIn, lstLpbk, pktActive, pktActiveReg) is
-      variable rdy : std_logic;
-   begin
-      rdy       := rdyLpbkIn;
-      if ( dropSwitch = '1' ) then
-         vldLpbkOu <= '0';
-         rdyLpbkOu <= '1';
-      else
-         vldLpbkOu <= vldLpbkIn;
-         rdyLpbkOu <= rdy;
-      end if;
-      pktActive <= (vldLpbkIn or pktActiveReg);
-      if ( rising_edge(clk) ) then
-         if ( pktActive = '0' ) then
-            dropSwitch <= dropRequest;
-         end if;
-         if ( vldLpbkIn = '1' ) then
-            pktActiveReg <= '1';
-         end if;
-         if ( (vldLpbkIn and rdy) = '1' ) then
-            if ( lstLpbk = '1' ) then
-               pktActiveReg <= '0';
-               dropSwitch   <= dropRequest;
-            end if;
+      if ( rising_edge( clk ) ) then
+         droppedLst <= dropped;
+         if ( (dropped and not droppedLst) = '1' ) then
+            numDropped <= numDropped + 1;
          end if;
       end if;
-   end process P_DROP;
+   end process P_SEQ;
 
-   end block B_DROP;
-
-   U_DUT : entity work.RelLnk
+   U_A : entity work.RelLnk
       generic map (
-         LD_FIFO_DEPTH_G => 4,
+         LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C,
          REX_TIMEOUT_G   => to_unsigned(50, RelLnkTimeoutType'length),
          FAST_ACK_G      => false
       )
@@ -145,22 +162,72 @@ begin
          vldInpTx        => epInp.vld,
          lstInpTx        => epInp.lst,
          rdyInpTx        => rdyInp,
+         datOutRx        => open,
+         vldOutRx        => open,
+         lstOutRx        => open,
+         rdyOutRx        => open,
+         abtOutRx        => open,
+
+         datOutTx        => epA2C.dat,
+         vldOutTx        => epA2C.vld,
+         lstOutTx        => epA2C.lst,
+         rdyOutTx        => rdyA2C,
+         datInpRx        => epB2A.dat,
+         vldInpRx        => epB2A.vld,
+         lstInpRx        => epB2A.lst,
+         rdyInpRx        => rdyB2A,
+         statistics      => statsA
+      );
+
+   U_C : entity work.StrmBufOrDrop
+      generic map (
+         LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C
+      )
+      port map (
+         clk             => clk,
+         rst             => rst,
+         datInp          => epA2C.dat,
+         vldInp          => epA2C.vld,
+         lstInp          => epA2C.lst,
+         rdyInp          => rdyA2C,
+         datOut          => epC2B.dat,
+         vldOut          => epC2B.vld,
+         lstOut          => epC2B.lst,
+         rdyOut          => rdyC2B,
+         dropped         => dropped
+      );
+
+   U_B : entity work.RelLnk
+      generic map (
+         LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C,
+         REX_TIMEOUT_G   => to_unsigned(50, RelLnkTimeoutType'length),
+         FAST_ACK_G      => false
+      )
+      port map (
+         clk             => clk,
+         rst             => rst,
+
+         datInpTx        => open,
+         vldInpTx        => open,
+         lstInpTx        => open,
+         rdyInpTx        => open,
          datOutRx        => epOut.dat,
          vldOutRx        => epOut.vld,
          lstOutRx        => epOut.lst,
          rdyOutRx        => rdyOut,
          abtOutRx        => abtOut,
 
-         datOutTx        => datLpbk,
-         vldOutTx        => vldLpbkIn,
-         lstOutTx        => lstLpbk,
-         rdyOutTx        => rdyLpbkOu,
-         datInpRx        => datLpbk,
-         vldInpRx        => vldLpbkOu,
-         lstInpRx        => lstLpbk,
-         rdyInpRx        => rdyLpbkIn,
-         statistics      => stats
+         datOutTx        => epB2A.dat,
+         vldOutTx        => epB2A.vld,
+         lstOutTx        => epB2A.lst,
+         rdyOutTx        => rdyB2A,
+         datInpRx        => epC2B.dat,
+         vldInpRx        => epC2B.vld,
+         lstInpRx        => epC2B.lst,
+         rdyInpRx        => rdyC2B,
+         statistics      => statsB
       );
+
 
 end architecture rtl;
 
