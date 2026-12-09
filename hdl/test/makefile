@@ -71,11 +71,11 @@ RelLnk.o: RelLnkPkg.o PktUtilFifo.o
 PktDropRnd.o: PktDrop.o RndPkg.o
 StrmPauseRnd.o: StrmPause.o RndPkg.o
 StrmBufOrDrop.o: PktUtilFifo.o
-StrmBufOrDropTb.o: StrmBufOrDrop.o
-RelLnkFlowCtrlTb.o: RelLnk.o
+StrmBufOrDropTb.o: StrmBufOrDrop.o PktUtilTestPkg.o
+RelLnkFlowCtrlTb.o: RelLnk.o PktUtilTestPkg.o
 
-RelLnkTb.o: RelLnkPkg.o RelLnk.o PktUtilFifo.o
-RelLnkRndTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o
+RelLnkTb.o: RelLnkPkg.o RelLnk.o PktUtilFifo.o PktUtilTestPkg.o
+RelLnkRndTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o PktUtilTestPkg.o
 RelLnkSynTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o
 
 .PHONY: clean test all

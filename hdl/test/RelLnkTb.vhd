@@ -32,14 +32,12 @@ use     std.textio.all;
 
 use     work.CrcPkg.all;
 use     work.RelLnkPkg.all;
+use     work.PktUtilTestPkg.all;
 
 entity RelLnkTb is
 end entity RelLnkTb;
 
 architecture rtl of RelLnkTb is
-
-   signal clk                : std_logic := '0';
-   signal rst                : std_logic := '0';
 
    signal datInp             : std_logic_vector(7 downto 0);
    signal vldInp             : std_logic := '0';
@@ -76,12 +74,8 @@ architecture rtl of RelLnkTb is
    signal rdyFbkI            : std_logic;
    signal lstFbkI            : std_logic;
 
-   type Slv9Array  is array (natural range <>) of std_logic_vector(8 downto 0);
-   type Slv10Array is array (natural range <>) of std_logic_vector(9 downto 0);
-
    signal idx                : natural   := 0;
    signal got                : natural   := 0;
-   signal don                : boolean   := false;
    signal phase              : natural   := 0;
 
    constant FEED_C : Slv9Array := (
@@ -108,11 +102,7 @@ begin
 
    P_CLK : process is
    begin
-      wait for 1 us;
-      clk <= not clk;
-      if ( don ) then
-         wait;
-      end if;
+      clockGenerator(clk);
    end process P_CLK;
 
    datInp <= FEED_C(idx)(7 downto 0) when idx < FEED_C'length else x"00";

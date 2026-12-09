@@ -32,26 +32,12 @@ use     std.textio.all;
 
 use     work.CrcPkg.all;
 use     work.RelLnkPkg.all;
+use     work.PktUtilTestPkg.all;
 
 entity RelLnkFlowCtrlTb is
 end entity RelLnkFlowCtrlTb;
 
 architecture rtl of RelLnkFlowCtrlTb is
-
-   signal clk                : std_logic := '0';
-   signal rst                : std_logic := '0';
-
-   type EPType is record
-      dat                    : std_logic_vector(7 downto 0);
-      vld                    : std_logic;
-      lst                    : std_logic;
-   end record EPType;
-
-   constant EP_INIT_C : EPType := (
-      dat                    => (others => '0'),
-      vld                    => '0',
-      lst                    => '0'
-   );
 
    signal stats              : RelLnkStatsType;
 
@@ -70,10 +56,6 @@ architecture rtl of RelLnkFlowCtrlTb is
    signal lstLpbk            : std_logic;
    signal dropRequest        : std_logic := '0';
 
-   type Slv8Array  is array (natural range <>) of std_logic_vector(7 downto 0);
-
-   signal don                : boolean   := false;
-
    constant P1 : Slv8Array := (
       x"00",
       x"01",
@@ -87,70 +69,11 @@ architecture rtl of RelLnkFlowCtrlTb is
       return l.all;
    end function to_str;
 
-   procedure tic is
-   begin
-      wait until rising_edge(clk);
-   end procedure tic;
-
-   procedure send(signal e : out EPType; signal r : in std_logic; constant m : Slv8Array) is
-      variable i : natural;
-   begin
-      i := m'low;
-      while ( i <= m'high ) loop
-         e.dat <= m(i);
-	 e.vld <= '1';
-	 e.lst <= '0';
-	 if ( i = m'high ) then
-	    e.lst <= '1';
-	 end if;
-	 tic;
-	 while ( r = '0' ) loop
-	   tic;
-	 end loop;
-	 i := i + 1;
-      end loop;
-      e.vld <= '0';
-      tic;
-   end procedure send;
-
-   procedure check(signal e : in EPType; signal r : out std_logic; constant m : Slv8Array) is
-      variable i : natural;
-   begin
-      i := m'low;
-      r <= '1';
-      while ( i <= m'high ) loop
-         tic;
-	 while ( e.vld = '0' ) loop
-	   tic;
-	 end loop;
-         assert e.dat = m(i)                 severity failure;
-         assert (e.lst = '1') = (i = m'high) severity failure;
-	 i := i + 1;
-      end loop;
-      r <= '0';
-      tic;
-   end procedure check;
-
-   procedure drop(signal e : in EPType; signal a : out std_logic) is
-   begin
-      a <= '1';
-      tic;
-      while ( (e.vld and e.lst) = '0' ) loop
-         tic;
-      end loop;
-      a <= '0';
-      tic;
-   end procedure drop;
-
 begin
 
    P_CLK : process is
    begin
-      wait for 1 us;
-      clk <= not clk;
-      if ( don ) then
-         wait;
-      end if;
+      clockGenerator(clk);
    end process P_CLK;
 
    P_FEED : process is

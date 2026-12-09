@@ -30,6 +30,7 @@ use     ieee.numeric_std.all;
 
 use     work.RndPkg.all;
 use     work.RelLnkPkg.all;
+use     work.PktUtilTestPkg.all;
 
 entity RelLnkRndTb is
 end entity RelLnkRndTb;
@@ -58,9 +59,6 @@ architecture rtl of RelLnkRndTb is
 
    constant LD_DROP_C        : positive  := 4;
    constant DROP_ENA_C       : std_logic := '1';
-
-   signal clk                : std_logic := '0';
-   signal rst                : std_logic := '0';
 
    signal datInpO            : std_logic_vector(7 downto 0);
    signal vldInpO            : std_logic := '0';
@@ -110,12 +108,8 @@ architecture rtl of RelLnkRndTb is
    signal rdyp2a             : std_logic;
    signal lstp2a             : std_logic;
 
-   type Slv9Array  is array (natural range <>) of std_logic_vector(8 downto 0);
-   type Slv10Array is array (natural range <>) of std_logic_vector(9 downto 0);
-
    signal idx                : natural   := 0;
    signal got                : natural   := 0;
-   signal don                : boolean   := false;
    signal phase              : natural   := 0;
 
    constant END_PHASE_C : integer := 4;
@@ -124,11 +118,7 @@ begin
 
    P_CLK : process is
    begin
-      wait for 1 us;
-      clk <= not clk;
-      if ( don ) then
-         wait;
-      end if;
+      clockGenerator(clk);
    end process P_CLK;
 
    P_FEED : process ( clk ) is
