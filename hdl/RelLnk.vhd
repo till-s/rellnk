@@ -132,7 +132,7 @@ end entity RelLnk;
 
 architecture rtl of RelLnk is
 
-   -- flow-control / busy note: if this feature is implemented then
+   -- flow-control / busy note:
    -- the REX queue must periodically traversed resetting expired
    -- timeouts to the current time - otherwise there might be a roll-over
    -- at some point!
@@ -517,14 +517,19 @@ begin
                -- entire retransmission is still valid.
                v.txState     := REX_CLEAN;
                v.rexAck      := getReqNo(rexFifoRdDat) - 1;
-            elsif ( (rexFifoEmpty = '0' ) and (timeDiff(r.curTime, getTimeout(rexFifoRdDat)) >= 0) and (r.txWin > 0) ) then
+            elsif ( (rexFifoEmpty = '0' ) and (timeDiff(r.curTime, getTimeout(rexFifoRdDat)) >= 0) ) then
                -- retransmissions?
-               v.txState     := REX_HDR;
-               v.rexRdPtr    := r.fifoHoldPtr;
-               v.rexReq      := getReqNo(rexFifoRdDat);
-               v.rexAck      := r.txAck;
-               v.rexLstPtr   := getLstPtr(rexFifoRdDat);
-               rexFifoRdEna <= '1';
+               if ( r.txWin > 0 ) then
+                  v.txState     := REX_HDR;
+                  v.rexRdPtr    := r.fifoHoldPtr;
+                  v.rexReq      := getReqNo(rexFifoRdDat);
+                  v.rexAck      := r.txAck;
+                  v.rexLstPtr   := getLstPtr(rexFifoRdDat);
+                  rexFifoRdEna  <= '1';
+               else
+                  -- tx window closed; refresh timouts to avoid roll-overs
+                  v.txState     := REX_ABORT;
+               end if;
             elsif ( ((r.txReq - r.txAck) < r.txWin) and (vldInpTx = '1') ) then
                -- step sequence number
                v.txReq       := r.txReq + 1;
@@ -717,7 +722,7 @@ begin
          -- The REX_ABORT state serves the purpose to restore the rexFifo state
          -- so it can be cleaned of already ACKed messages.
          -- This state may also be used to 'wipe' the timeouts. If flow-control
-         -- is ever implemented already expired timeouts in the REX queue must
+         -- is active then already expired timeouts in the REX queue must
          -- periodically be updated so that roll-over issues are avoided.
          when REX_ABORT =>
             -- reset the read pointer
@@ -728,7 +733,7 @@ begin
                -- copy read data to the back
                -- after this operation the expiration times will no longer
                -- be monotonic; the retransmissions already sent are at
-               -- the head with a post-poined timeout, whereas the retransmissions
+               -- the head with a post-poned timeout, whereas the retransmissions
                -- that still need to be done will have their original
                -- expiration time. However, since we enter this state because
                -- new ACKs have been received we will go through REX_CLEAN and
