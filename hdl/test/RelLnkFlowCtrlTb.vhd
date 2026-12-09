@@ -39,6 +39,8 @@ end entity RelLnkFlowCtrlTb;
 architecture rtl of RelLnkFlowCtrlTb is
 
    constant LD_FIFO_DEPTH_C  : natural   := 4;
+   constant WINSZ_C          : RelLnkSeqNoType := to_unsigned(3, RelLnkSeqNoType'length);
+   constant REX_TIMEOUT_C    : RelLnkTimeoutType := to_unsigned(50, RelLnkTimeoutType'length);
 
    signal clk                : std_logic := '0';
    signal rst                : std_logic := '0';
@@ -63,6 +65,8 @@ architecture rtl of RelLnkFlowCtrlTb is
    signal epOut              : EPType    := EP_INIT_C;
    signal rdyOut             : std_logic := '0';
    signal abtOut             : std_logic := '0';
+   signal spcOut             : RelLnkSeqNoType := WINSZ_C;
+   signal winOut             : integer   := to_integer(WINSZ_C);
 
    signal epA2C              : EPType    := EP_INIT_C;
    signal rdyA2C             : std_logic := '0';
@@ -74,8 +78,11 @@ architecture rtl of RelLnkFlowCtrlTb is
    signal dropped            : std_logic;
    signal droppedLst         : std_logic := '0';
    signal numDropped         : integer   := 0;
+   signal numA2BFrames       : integer   := 0;
 
    signal phas               : integer   := 0;
+
+   signal bufFrameCnt        : unsigned(1 downto 0);
 
    type Slv8Array  is array (natural range <>) of std_logic_vector(7 downto 0);
 
@@ -135,16 +142,21 @@ architecture rtl of RelLnkFlowCtrlTb is
       tic;
    end procedure send;
 
-   procedure send(signal e : out EPType; signal r : in std_logic; constant i : integer) is
+   function toSlv8Array(constant i : in integer) return Slv8Array is
       variable v : Slv8Array(0 to 3);
       variable x : unsigned(31 downto 0);
    begin
       x := to_unsigned(i, x'length);
       for j in v'range loop
-         v(i) := std_logic_vector(x(7 downto 0));
+         v(j) := std_logic_vector(x(7 downto 0));
          x    := shift_right(x, 8);
       end loop;
-      send(e, r, v);
+      return v;
+   end function toSlv8Array;
+
+   procedure send(signal e : out EPType; signal r : in std_logic; constant i : integer) is
+   begin
+      send(e, r, toSlv8Array(i));
    end procedure send;
 
    procedure check(signal e : in EPType; signal r : out std_logic; constant m : Slv8Array) is
@@ -165,6 +177,12 @@ architecture rtl of RelLnkFlowCtrlTb is
       tic;
    end procedure check;
 
+   procedure check(signal e : in EPType; signal r : out std_logic; constant i : integer) is
+      variable v : Slv8Array(0 to 3);
+   begin
+      check(e, r, toSlv8Array(i));
+   end procedure check;
+
    procedure drop(signal e : in EPType; signal a : out std_logic) is
    begin
       a <= '1';
@@ -175,6 +193,20 @@ architecture rtl of RelLnkFlowCtrlTb is
       a <= '0';
       tic;
    end procedure drop;
+
+   procedure waitphas(constant p : integer) is
+   begin
+      while ( phas /= p ) loop
+         tic;
+      end loop;
+   end procedure waitphas;
+
+   procedure delay(constant p : integer) is
+   begin
+      for i in 1 to p loop
+         tic;
+      end loop;
+   end procedure delay;
 
 begin
 
@@ -190,14 +222,20 @@ begin
    P_FEED : process is
    begin
       send(epInp, rdyInp, P1);
-      while ( phas = 0 ) loop
-         tic;
-      end loop;
+      waitphas(1);
       send(epInp, rdyInp, P2);
+      waitphas(2);
+      send(epInp, rdyInp, 1234);
+      waitphas(3);
+      for i in 10000 to 10100 loop
+         send(epInp, rdyInp, i);
+      end loop;
       wait;
    end process P_FEED;
 
    P_CHECK: process is
+      variable rexCnt : integer;
+      variable datCnt : integer;
    begin
       drop(epOut, abtOut);
       check(epOut, rdyOut, P1);
@@ -205,12 +243,31 @@ begin
       assert (statsA.txRex = 1) severity failure;
       assert (statsB.rxDat = 1) severity failure;
       assert (statsB.rxAbt = 1) severity failure;
-      phas <= phas + 1;
+      phas <= 1;
       while ( numDropped = 0 ) loop
          tic;
       end loop;
       check(epOut, rdyOut, P2);
-      don <= true;
+      rexCnt := to_integer(statsA.txRex);
+      winOut <= 0;
+      phas   <= 2;
+      delay(2*to_integer(REX_TIMEOUT_C));
+      assert statsA.txRex = rexCnt report "Retransmissions while rxSpc = 0" severity failure;
+      winOut <= 1;
+      check(epOut, rdyOut, 1234);
+      assert statsA.txRex = rexCnt report "Retransmissions count after pause wrong" severity failure;
+      assert bufFrameCnt = 0 report "Expected 0 buffered frames" severity failure;
+      winOut <= -1;
+      phas   <= 3;
+      for i in 10000 to 10100 loop
+         delay(to_integer(REX_TIMEOUT_C) + (i mod 33));
+         check(epOut, rdyOut, i);
+      end loop;
+      assert statsA.txRex = rexCnt report "Retransmissions count after 100 flow-controlled msgs wrong" severity failure;
+      assert statsA.txDat = statsB.rxDat severity failure;
+      assert statsB.txDat = statsA.rxDat severity failure;
+      assert statsA.txDat = numA2BFrames severity failure;
+      don    <= true;
       report "Test PASSED";
       wait;
    end process P_CHECK;
@@ -218,6 +275,9 @@ begin
    P_SEQ : process ( clk ) is
    begin
       if ( rising_edge( clk ) ) then
+         if ( (epInp.vld and epInp.lst and rdyInp) = '1' ) then
+            numA2BFrames <= numA2BFrames + 1;
+         end if;
          droppedLst <= dropped;
          if ( (dropped and not droppedLst) = '1' ) then
             numDropped <= numDropped + 1;
@@ -225,10 +285,20 @@ begin
       end if;
    end process P_SEQ;
 
+   P_WIN : process (winOut, bufFrameCnt) is
+   begin
+      if ( winOut >= 0 ) then
+         spcOut <= to_unsigned(winOut, spcOut'length);
+      else
+         spcOut <= to_unsigned(-winOut, spcOut'length) - bufFrameCnt;
+      end if;
+   end process P_WIN;
+
    U_A : entity work.RelLnk
       generic map (
+         REL_LNK_WINSZ_G => to_integer(WINSZ_C),
          LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C,
-         REX_TIMEOUT_G   => to_unsigned(50, RelLnkTimeoutType'length),
+         REX_TIMEOUT_G   => REX_TIMEOUT_C,
          FAST_ACK_G      => false
       )
       port map (
@@ -258,7 +328,8 @@ begin
 
    U_C : entity work.StrmBufOrDrop
       generic map (
-         LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C
+         LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C,
+         LD_FRAME_CNT_G  => bufFrameCnt'length
       )
       port map (
          clk             => clk,
@@ -271,13 +342,15 @@ begin
          vldOut          => epC2B.vld,
          lstOut          => epC2B.lst,
          rdyOut          => rdyC2B,
-         dropped         => dropped
+         dropped         => dropped,
+         frameCnt        => bufFrameCnt
       );
 
    U_B : entity work.RelLnk
       generic map (
+         REL_LNK_WINSZ_G => to_integer(WINSZ_C),
          LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C,
-         REX_TIMEOUT_G   => to_unsigned(50, RelLnkTimeoutType'length),
+         REX_TIMEOUT_G   => REX_TIMEOUT_C,
          FAST_ACK_G      => false
       )
       port map (
@@ -293,6 +366,7 @@ begin
          lstOutRx        => epOut.lst,
          rdyOutRx        => rdyOut,
          abtOutRx        => abtOut,
+         spcOutRx        => spcOut,
 
          datOutTx        => epB2A.dat,
          vldOutTx        => epB2A.vld,
