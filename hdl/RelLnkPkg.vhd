@@ -115,6 +115,8 @@ package RelLnkPkg is
       rxSyn         => (others => '0')
    );
 
+   procedure reportStats(constant x: in RelLnkStatsType);
+
 end package RelLnkPkg;
 
 package body RelLnkPkg is
@@ -190,5 +192,19 @@ package body RelLnkPkg is
       v := shift_right(unsigned(x),  0);
       return RelLnkMsgType(resize(v, RelLnkMsgType'length));
    end function hdrGetMsgType;
+
+   procedure reportStats(constant x: in RelLnkStatsType) is
+   begin
+      report "TX DATA frames:              " & integer'image(to_integer(x.txDat));
+      report "TX retransmissions:          " & integer'image(to_integer(x.txRex));
+      report "TX aborted retransmissions   " & integer'image(to_integer(x.txAbt));
+      report "TX ACKONLY frames:           " & integer'image(to_integer(x.txAck));
+      report "TX SYN frames:               " & integer'image(to_integer(x.txSyn));
+      report "RX DATA frames:              " & integer'image(to_integer(x.rxDat));
+      report "RX dropped DATA frames:      " & integer'image(to_integer(x.rxDrp));
+      report "RX aborted DATA frames:      " & integer'image(to_integer(x.rxAbt));
+      report "RX ACKONLY frames:           " & integer'image(to_integer(x.rxAck));
+      report "RX SYN frames:               " & integer'image(to_integer(x.rxSyn));
+   end procedure reportStats;
 
 end package body RelLnkPkg;

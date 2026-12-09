@@ -138,26 +138,26 @@ begin
          FAST_ACK_G      => false
       )
       port map (
-         clk      => clk,
-         rst      => rst,
+         clk             => clk,
+         rst             => rst,
 
-         datInpTx => datInp,
-         vldInpTx => vldInp,
-         lstInpTx => lstInp,
-         rdyInpTx => rdyInp,
-         datOutRx => datOut,
-         vldOutRx => vldOut,
-         lstOutRx => lstOut,
-         rdyOutRx => rdyOut,
+         datInpTx        => datInp,
+         vldInpTx        => vldInp,
+         lstInpTx        => lstInp,
+         rdyInpTx        => rdyInp,
+         datOutRx        => datOut,
+         vldOutRx        => vldOut,
+         lstOutRx        => lstOut,
+         rdyOutRx        => rdyOut,
 
-         datOutTx => data2b,
-         vldOutTx => vlda2bI,
-         lstOutTx => lsta2b,
-         rdyOutTx => rdya2bO,
-         datInpRx => datb2aO,
-         vldInpRx => vldb2aO,
-         lstInpRx => lstb2aO,
-         rdyInpRx => rdyb2aI
+         datOutTx        => data2b,
+         vldOutTx        => vlda2bI,
+         lstOutTx        => lsta2b,
+         rdyOutTx        => rdya2bO,
+         datInpRx        => datb2aO,
+         vldInpRx        => vldb2aO,
+         lstInpRx        => lstb2aO,
+         rdyInpRx        => rdyb2aI
       );
 
    -- intermediate storage for fed-back packet; otherwise
@@ -203,26 +203,26 @@ begin
          FAST_ACK_G      => false
       )
       port map (
-         clk      => clk,
-         rst      => rst,
+         clk             => clk,
+         rst             => rst,
 
-         datInpTx => datFbkO,
-         vldInpTx => vldFbkO,
-         lstInpTx => lstFbkO,
-         rdyInpTx => rdyFbkO,
-         datOutRx => datFbkI,
-         vldOutRx => vldFbkI,
-         lstOutRx => lstFbkI,
-         rdyOutRx => rdyFbkI,
+         datInpTx        => datFbkO,
+         vldInpTx        => vldFbkO,
+         lstInpTx        => lstFbkO,
+         rdyInpTx        => rdyFbkO,
+         datOutRx        => datFbkI,
+         vldOutRx        => vldFbkI,
+         lstOutRx        => lstFbkI,
+         rdyOutRx        => rdyFbkI,
 
-         datOutTx => datb2aI,
-         vldOutTx => vldb2aI,
-         lstOutTx => lstb2aI,
-         rdyOutTx => rdyb2aO,
-         datInpRx => data2b,
-         vldInpRx => vlda2bO,
-         lstInpRx => lsta2b,
-         rdyInpRx => rdya2bI
+         datOutTx        => datb2aI,
+         vldOutTx        => vldb2aI,
+         lstOutTx        => lstb2aI,
+         rdyOutTx        => rdyb2aO,
+         datInpRx        => data2b,
+         vldInpRx        => vlda2bO,
+         lstInpRx        => lsta2b,
+         rdyInpRx        => rdya2bI
       );
 
    B_TEST : block is

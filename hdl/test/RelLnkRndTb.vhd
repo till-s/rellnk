@@ -33,11 +33,16 @@ use     work.RelLnkPkg.all;
 use     work.PktUtilTestPkg.all;
 
 entity RelLnkRndTb is
+   generic (
+      LD_PLD_SIZE_G    : natural := 3;
+      DROP_ENA_G       : natural := 1;
+      FIXED_STALL_G    : integer := -10
+   );
 end entity RelLnkRndTb;
 
 architecture rtl of RelLnkRndTb is
 
-   constant LD_PLD_SIZE_C    : natural   := 3;
+   constant LD_PLD_SIZE_C    : natural   := LD_PLD_SIZE_G;
    constant LD_FIFO_DEPTH_C  : natural   := LD_PLD_SIZE_C + 3; -- (pld + hdr)*winsz
 
    function ite(constant c : boolean; constant t,f : integer) return integer is
@@ -45,7 +50,12 @@ architecture rtl of RelLnkRndTb is
       if ( c ) then return t; else return f; end if;
    end function ite;
 
-   constant FIXED_STALL_C    : integer   := -10; --10;
+   function toSl(constant c : boolean) return std_logic is
+   begin
+      if (c) then return '1'; else return '0'; end if;
+   end function toSl;
+
+   constant FIXED_STALL_C    : integer   := FIXED_STALL_G;
    constant FIXED_STALL_B2A_C: integer   := 8*FIXED_STALL_C;
    constant TIMEOUT_C        : natural   := 2**LD_PLD_SIZE_C * 5 * ite(FIXED_STALL_C > 0, FIXED_STALL_C, 1);
    constant ALV_TIMEOUT_C    : unsigned  := to_unsigned(20, 6);
@@ -58,7 +68,7 @@ architecture rtl of RelLnkRndTb is
    constant N_PKTS_C         : positive  := 20000;
 
    constant LD_DROP_C        : positive  := 4;
-   constant DROP_ENA_C       : std_logic := '1';
+   constant DROP_ENA_C       : std_logic := toSl(DROP_ENA_G /= 0);
 
    signal datInpO            : std_logic_vector(7 downto 0);
    signal vldInpO            : std_logic := '0';
@@ -112,6 +122,9 @@ architecture rtl of RelLnkRndTb is
    signal got                : natural   := 0;
    signal phase              : natural   := 0;
 
+   signal statsPing          : RelLnkStatsType;
+   signal statsPong          : RelLnkStatsType;
+
    constant END_PHASE_C : integer := 4;
 
 begin
@@ -160,6 +173,9 @@ begin
             assert ( datOutO = dChk                ) severity failure;
             if ( lstOutO = '1' ) then
                got <= got + 1;
+              if ( got mod 100 = 0 ) then
+                 report "received " & integer'image(got) & "/" & integer'image(N_PKTS_C) & " frames";
+               end if;
                rnd(s1Chk, s2Chk, u);
                lstChk  := signed(resize(u, lstChk'length));
             else
@@ -168,6 +184,10 @@ begin
             rnd(s1Chk, s2Chk, dChk);
          end if;
          if ( got = N_PKTS_C ) then
+	    report "PING/Sending Station Statistics:";
+	    reportStats(statsPing);
+	    report "PONG/Receiing Station Statistics:";
+	    reportStats(statsPong);
             report "TEST PASSED";
             don <= true;
          end if;
@@ -187,26 +207,27 @@ begin
          REL_LNK_WINSZ_G => WINSZ_C
       )
       port map (
-         clk      => clk,
-         rst      => rst,
+         clk             => clk,
+         rst             => rst,
 
-         datInpTx => datInpO,
-         vldInpTx => vldInpO,
-         lstInpTx => lstInpO,
-         rdyInpTx => rdyInpI,
-         datOutRx => open,
-         vldOutRx => open,
-         lstOutRx => open,
-         rdyOutRx => '1',
+         datInpTx        => datInpO,
+         vldInpTx        => vldInpO,
+         lstInpTx        => lstInpO,
+         rdyInpTx        => rdyInpI,
+         datOutRx        => open,
+         vldOutRx        => open,
+         lstOutRx        => open,
+         rdyOutRx        => '1',
 
-         datOutTx => data2d,
-         vldOutTx => vlda2d,
-         lstOutTx => lsta2d,
-         rdyOutTx => rdya2d,
-         datInpRx => datp2a,
-         vldInpRx => vldp2a,
-         lstInpRx => lstp2a,
-         rdyInpRx => rdyp2a
+         datOutTx        => data2d,
+         vldOutTx        => vlda2d,
+         lstOutTx        => lsta2d,
+         rdyOutTx        => rdya2d,
+         datInpRx        => datp2a,
+         vldInpRx        => vldp2a,
+         lstInpRx        => lstp2a,
+         rdyInpRx        => rdyp2a,
+	 statistics      => statsPing
       );
 
    U_DROP_A2B : entity work.PktDropRnd
@@ -310,27 +331,28 @@ begin
          REL_LNK_WINSZ_G => WINSZ_C
       )
       port map (
-         clk      => clk,
-         rst      => rst,
+         clk             => clk,
+         rst             => rst,
 
-         datInpTx => x"00",
-         vldInpTx => '0',
-         lstInpTx => '0',
-         rdyInpTx => open,
-         datOutRx => datOutI,
-         vldOutRx => vldOutI,
-         lstOutRx => lstOutI,
-         rdyOutRx => rdyOutO,
+         datInpTx        => x"00",
+         vldInpTx        => '0',
+         lstInpTx        => '0',
+         rdyInpTx        => open,
+         datOutRx        => datOutI,
+         vldOutRx        => vldOutI,
+         lstOutRx        => lstOutI,
+         rdyOutRx        => rdyOutO,
 
-         datOutTx => datb2d,
-         vldOutTx => vldb2d,
-         lstOutTx => lstb2d,
-         rdyOutTx => rdyb2d,
-         datInpRx => datp2b,
-         vldInpRx => vldp2b,
-         lstInpRx => lstp2b,
-         rdyInpRx => rdyp2b
-      );
+         datOutTx        => datb2d,
+         vldOutTx        => vldb2d,
+         lstOutTx        => lstb2d,
+         rdyOutTx        => rdyb2d,
+         datInpRx        => datp2b,
+         vldInpRx        => vldp2b,
+         lstInpRx        => lstp2b,
+         rdyInpRx        => rdyp2b,
+     	 statistics      => statsPong
+   );
 
    U_PAUSE_INP : entity work.StrmPauseRnd
       generic map (
