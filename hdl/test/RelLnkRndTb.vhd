@@ -35,11 +35,12 @@ use     work.PktUtilTestPkg.all;
 
 entity RelLnkRndTb is
    generic (
-      LD_PLD_SIZE_G    : natural := 3;
-      DROP_ENA_G       : natural := 1;
-      FIXED_STALL_G    : integer := -10;
-      N_PKTS_G         : natural := 20000;
-      FLOW_CTL_G       : integer := 0
+      LD_PLD_SIZE_G    : natural  := 3;
+      DROP_ENA_G       : natural  := 1;
+      FIXED_STALL_G    : integer  := -10;
+      N_PKTS_G         : natural  := 20000;
+      FLOW_CTL_G       : integer  := 0;
+      PRESCALER_G      : positive := 1
    );
 end entity RelLnkRndTb;
 
@@ -152,7 +153,7 @@ begin
             end if;
             rnd(s1,s2,d);
          end if;
-            
+
          if ( (epOutO.vld and rdyOutO) = '1' ) then
             assert ( epOutO.lst = lstChk(lstChk'left) ) severity failure;
             assert ( epOutO.dat = dChk                ) severity failure;
@@ -171,11 +172,12 @@ begin
          if ( got = N_PKTS_C ) then
             if ( FLOW_CTL_G /= 0 and DROP_ENA_G = 0 ) then
                assert statsPing.txRex = 0 report "Retransmission count of zero expected" severity failure;
+               assert statsPing.txAbt = 0 report "Retransmission abort count of zero expected" severity failure;
             end if;
-	    report "PING/Sending Station Statistics:";
-	    reportStats(statsPing);
-	    report "PONG/Receiving Station Statistics:";
-	    reportStats(statsPong);
+            report "PING/Sending Station Statistics:";
+            reportStats(statsPing);
+            report "PONG/Receiving Station Statistics:";
+            reportStats(statsPong);
             report "TEST PASSED";
             don <= true;
          end if;
@@ -189,6 +191,7 @@ begin
    U_PING : entity work.RelLnk
       generic map (
          LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C,
+         PRESCALER_G     => PRESCALER_G,
          REX_TIMEOUT_G   => to_unsigned(TIMEOUT_C, RelLnkTimeoutType'length),
          ALV_TIMEOUT_G   => ALV_TIMEOUT_C,
          FAST_ACK_G      => false,
@@ -206,7 +209,7 @@ begin
          vldOutRx        => open,
          lstOutRx        => open,
          rdyOutRx        => '1',
- 
+
          datOutTx        => epChnlInp(0).dat,
          vldOutTx        => epChnlInp(0).vld,
          lstOutTx        => epChnlInp(0).lst,
@@ -289,6 +292,7 @@ begin
    U_PONG : entity work.RelLnk
       generic map (
          LD_FIFO_DEPTH_G => LD_FIFO_DEPTH_C,
+         PRESCALER_G     => PRESCALER_G,
          REX_TIMEOUT_G   => to_unsigned(TIMEOUT_C, RelLnkTimeoutType'length),
          ALV_TIMEOUT_G   => ALV_TIMEOUT_C,
          FAST_ACK_G      => false,
@@ -318,7 +322,7 @@ begin
          lstInpRx        => epChnlOut(0).lst,
          rdyInpRx        => rdyChnlOut(0),
 
-     	 statistics      => statsPong
+              statistics      => statsPong
    );
 
    G_NO_FIFO : if ( FLOW_CTL_G = 0 ) generate
@@ -344,6 +348,7 @@ begin
       begin
          if ( rising_edge( clk ) ) then
             v := fifoFrames;
+            assert DROP_ENA_G = 1 or statsPing.txAbt = 0 severity failure;
             if ( (fifoWrEna and fifoDatInp(8)) = '1' ) then
                v := v + 1;
             end if;

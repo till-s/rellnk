@@ -36,6 +36,9 @@ entity RelLnk is
       -- *must* be able to hold REL_LNK_WINSZ_G frames
       -- including their header (2 bytes).
       LD_FIFO_DEPTH_G : natural;
+      -- timing prescaler; for retransmission and keep-alive
+      -- timers.
+      PRESCALER_G     : positive := 1;
       -- retransmission timeout; pick so that this is
       -- longer than the worst-case round trip time!
       REX_TIMEOUT_G   : RelLnkTimeoutType;
@@ -132,6 +135,21 @@ end entity RelLnk;
 
 architecture rtl of RelLnk is
 
+   function nbits(constant x : in integer) return natural is
+      variable n : natural;
+   begin
+      -- reserve at least one bit (for x = 0 or 1)
+      -- signed(nbits downto 0) would work well for n=0
+      -- but ghdl simulation warns about to_signed(-1, 1)
+      -- truncating a bit-vector (even though 1 bit can
+      -- perfectly represent -1, 0).
+      n := 1;
+      while ( x > 2**n - 1 ) loop
+         n := n + 1;
+      end loop;
+      return n;
+   end function nbits;
+
    -- flow-control / busy note:
    -- the REX queue must periodically traversed resetting expired
    -- timeouts to the current time - otherwise there might be a roll-over
@@ -144,6 +162,13 @@ architecture rtl of RelLnk is
    constant KEEPALV_TIMEOUT_C   : AliveTimeoutType := AliveTimeoutType(resize(ALV_TIMEOUT_G, AliveTimeoutType'length));
    constant REX_FIFO_WIDTH_C    : natural          := RelLnkSeqNoExtType'length + FifoPtrType'length + RelLnkTimeoutType'length;
    constant REL_LNK_WINSZ_C     : RelLnkSeqNoType  := to_unsigned(REL_LNK_WINSZ_G, RelLnkSeqNoType'length);
+
+   -- convert from 1 based to -1 based count.
+   constant PRESCALER_C         : integer          := PRESCALER_G - 2;
+
+   subtype  PrescalerType      is signed(nbits(PRESCALER_C) downto 0);
+
+   constant PRESC_INIT_C        : PrescalerType    := to_signed(PRESCALER_C, PrescalerType'length);
 
    signal   fifoFull     : std_logic;
    signal   fifoEmpty    : std_logic;
@@ -192,6 +217,7 @@ architecture rtl of RelLnk is
       rxSpcLst          : RelLnkSeqNoType;
       rexReq            : RelLnkSeqNoExtType;
       rexAck            : RelLnkSeqNoExtType;
+      presc             : PrescalerType;
       curTime           : RelLnkTimeoutType;
       sendAck           : signed(KEEPALV_TIMEOUT_C'range);
       rexCmPtr          : signed(LD_REX_FIFO_DEPTH_C downto 0);
@@ -221,6 +247,9 @@ architecture rtl of RelLnk is
       rxSpcLst          => REL_LNK_WINSZ_C,
       rexReq            => to_unsigned(0, RelLnkSeqNoExtType'length),
       rexAck            => to_unsigned(0, RelLnkSeqNoExtType'length),
+      -- initialize so it rolls-over immediately; also correct
+      -- for PRESCALER_G = 1
+      presc             => PRESC_INIT_C,
       curTime           => (others => '0'),
       sendAck           => KEEPALV_TIMEOUT_C,
       rexCmPtr          => (others => '0'),
@@ -346,16 +375,21 @@ begin
       else
          v.rxSpc       := spcOutRx;
       end if;
-      v.curTime     := r.curTime + 1;
+
+      if ( r.presc < 0 ) then
+         v.presc   := PRESC_INIT_C;
+         v.curTime := r.curTime + 1;
+         if ( KEEPALV_TIMEOUT_C'length > 1 ) then
+            if ( r.sendAck >= 0 ) then
+               v.sendAck := r.sendAck - 1;
+            end if;
+         end if;
+      else
+         v.presc := r.presc - 1;
+      end if;
 
       if ( SYN_MASTER_G and (synReq = '1') ) then
          v.syn      := '1';
-      end if;
-
-      if ( KEEPALV_TIMEOUT_C'length > 1 ) then
-         if ( r.sendAck >= 0 ) then
-            v.sendAck := r.sendAck - 1;
-         end if;
       end if;
 
       case ( r.rxState ) is
@@ -393,7 +427,7 @@ begin
                   end if;
                else
                   if ( hdrGetReqExtend(datInpRx, r.rxReq) = r.rxReq + 1 ) then
-                     -- new in-order request; 
+                     -- new in-order request;
                      if ( FAST_ACK_G ) then
                         v.rxReq   := r.rxReq + 1;
                      else
@@ -411,7 +445,7 @@ begin
                   else
                      -- they might not have not seen rxReq; ensure we send an ACK
                      -- NOTE: do not set rxAck back to rxReq - 1; it may be picked
-                     --       up by the TX and send out of order! 
+                     --       up by the TX and send out of order!
                      v.sendAck(v.sendAck'left) := '1';
                      v.stats.rxDrp             := r.stats.rxDrp + 1;
                   end if;
@@ -568,13 +602,15 @@ begin
                txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_ACK_C, r.rxSpc);
             else
                txDat     := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_SYN_C, r.rxSpc);
-               -- reset the timeout; start timing once the message
+               -- reset the timeout; start timing once the messag
                -- has been sent
                v.curTime := (others => '0');
+               v.sendAck := KEEPALV_TIMEOUT_C;
+               v.presc   := PRESC_INIT_C;
             end if;
-	    -- rxSpc must not change after we set vldOutTx (while waiting
-	    -- for rdyOutTx).
-	    v.rxSpc    := r.rxSpc;
+            -- rxSpc must not change after we set vldOutTx (while waiting
+            -- for rdyOutTx).
+            v.rxSpc    := r.rxSpc;
             v.rxSpcLst := r.rxSpc;
             v.sendAck  := KEEPALV_TIMEOUT_C;
             if ( not HAVE_OOB_TX_G ) then
@@ -591,9 +627,9 @@ begin
 
          when TX_HDR =>
             txDat      := mkHdr1(r.txReq, r.rxAck, REL_LNK_MSG_DAT_C, r.rxSpc);
-	    -- rxSpc must not change after we set vldOutTx (while waiting
-	    -- for rdyOutTx).
-	    v.rxSpc    := r.rxSpc;
+            -- rxSpc must not change after we set vldOutTx (while waiting
+            -- for rdyOutTx).
+            v.rxSpc    := r.rxSpc;
             v.rxSpcLst := r.rxSpc;
             v.sendAck  := KEEPALV_TIMEOUT_C;
             vldOutTx   <= '1';
@@ -649,9 +685,9 @@ begin
                -- we sent the original
                v.rxAck    := r.rxReq;
                txDat      := mkHdr1(r.rexReq, v.rxAck, hdrGetMsgType(fifoRdDat), r.rxSpc);
-	       -- rxSpc must not change after we set vldOutTx (while waiting
+               -- rxSpc must not change after we set vldOutTx (while waiting
                -- for rdyOutTx).
-	       v.rxSpc    := r.rxSpc;
+               v.rxSpc    := r.rxSpc;
                v.rxSpcLst := r.rxSpc;
                v.sendAck  := KEEPALV_TIMEOUT_C;
                vldOutTx   <= not fifoEmpty; -- empty may temporarily assert
@@ -834,7 +870,7 @@ begin
          wrPtr           => rexFifoWrPtr,
          -- 'commit' pointer read possible up to here
          cmPtr           => rexFifoCmPtr,
-         
+
          datOut          => rexFifoRdDat,
          rdEna           => rexFifoRdEna,
          rdPtr           => rexFifoRdPtr,
@@ -860,7 +896,7 @@ begin
          wrPtr           => fifoWrPtr,
          -- 'commit' pointer read possible up to here
          cmPtr           => fifoWrPtr,
-         
+
          datOut          => fifoRdDat,
          rdEna           => fifoRdEna,
          rdPtr           => fifoRdPtr,
