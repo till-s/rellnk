@@ -40,6 +40,9 @@ test: $(PROGS)
 	@bash -e -c 'for prog in $(PROGS); do ./$$prog --ieee-asserts=disable-at-0; done'
 	@echo "Testing with 16-bit polynomial"
 	./CobsCrcLE15GenTb -gPOLY_G=49154 --ieee-asserts=disable-at-0
+	@echo "Testing Flow Control"
+	./RelLnkRndTb -gFLOW_CTL_G=1 -gDROP_ENA_G=0
+	./RelLnkRndTb -gFLOW_CTL_G=1 -gDROP_ENA_G=0 -gLD_PLD_SIZE_G=7 -gN_PKTS_G=10000
 
 %.o: %.vhd
 	$(GHDL) -a $(GHDLFLAGS) $<
@@ -75,7 +78,7 @@ StrmBufOrDropTb.o: StrmBufOrDrop.o PktUtilTestPkg.o
 RelLnkFlowCtrlTb.o: RelLnk.o StrmBufOrDrop.o PktUtilTestPkg.o
 
 RelLnkTb.o: RelLnkPkg.o RelLnk.o PktUtilFifo.o PktUtilTestPkg.o
-RelLnkRndTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o PktUtilTestPkg.o PktUtilFifo.o StrmBufOrDrop.o
+RelLnkRndTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o PktUtilTestPkg.o PktUtilFifo.o
 RelLnkSynTb.o: RndPkg.o RelLnkPkg.o RelLnk.o StrmPauseRnd.o PktDropRnd.o
 
 .PHONY: clean test all
