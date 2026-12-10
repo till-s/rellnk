@@ -233,16 +233,9 @@ architecture rtl of RelLnk is
       stats             => REL_LNK_STATS_INIT_C
    );
 
-   -- difference with a guard bit
    function timeDiff(constant l,r: unsigned) return signed is
-      variable maxl : natural;
    begin
-      maxl := l'length;
-      if ( r'length > maxl ) then
-         maxl := r'length;
-      end if;
-      maxl := maxl + 1;
-      return signed(resize(l, maxl) - resize(r,maxl));
+      return signed(l - r);
    end function timeDiff;
 
    function getTimeout(constant x : std_logic_vector) return RelLnkTimeoutType is
